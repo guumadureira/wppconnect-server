@@ -474,3 +474,51 @@ test('recebimento posterior remove restricao de lookupOnly sem perder mensagem a
   assert.equal(f.remote.clientCreates,1);
   assert.ok(f.app.customerContext.view(chat.id).history.some(e=>e.kind==='mensagem enviada'));
 });
+test('duas obras do cliente mantêm a conversa, a mensagem e a tarefa nos destinos escolhidos',async t=>{
+  const r=remote();
+  r.state.rows[ids.works].push(page(ids.other,ids.works,{Trabalho:title('Segunda obra'),'Cliente cadastrado':relation(ids.client)}));
+  const f=await fixture(t,{remoteServer:r});await f.bind();
+  const context=await f.view();
+  assert.equal((await f.action('',{workId:ids.work,version:context.version,requestId:randomUUID()},'PATCH')).status,200);
+  const message=f.app.db.prepare('SELECT id FROM messages WHERE conversation_id=? LIMIT 1').get(f.chat.id);
+  const body={messageId:message.id,workId:ids.other,version:(await f.view()).version};
+  assert.equal((await f.action('/message-work',{...body,messageId:randomUUID()})).status,404);
+  assert.equal((await f.action('/message-work',body)).status,200);
+  assert.equal((await f.view()).work_id,ids.work);
+  assert.equal((await f.view()).messageWorks[0].work_id,ids.other);
+  const owner=f.app.db.prepare('SELECT id FROM agents WHERE active=1 LIMIT 1').get();
+  const task={messageId:message.id,kind:'task',clientId:ids.client,workId:ids.other,title:'Entregar proposta',ownerId:owner.id,due:'2026-12-10'};
+  assert.equal((await f.action('/work-record',{...task,workId:ids.work})).status,409);
+  for(let i=0;i<2;i++)assert.equal((await f.action('/work-record',task)).status,200);
+  await f.app.customerContext.processQueue(true);
+  assert.equal((await f.view()).workRecords[0].state,'synced');
+  assert.equal(r.state.rows[ids.tasks].length,1);
+  assert.equal(r.state.rows[ids.tasks][0].properties['Trabalho integrado'].relation[0].id,ids.other);
+  assert.equal((await f.request('/api/reconciliation','GET',undefined,f.cookie)).status,200);
+});
+
+test('comprovante na proposta acompanha entrega sem duplicar o bloco',async t=>{
+  const r=remote(),base=r.transport,proposal=randomUUID(),block=randomUUID(),changes=[];
+  r.state.rows[ids.proposals].push(page(proposal,ids.proposals,{'Cliente cadastrado':relation(ids.client),'Trabalhos vinculados':relation(ids.work)}));
+  r.transport=async(url,opts)=>{
+    if(opts.method==='PATCH'&&url.includes('/blocks/')){
+      changes.push({url,body:JSON.parse(opts.body)});
+      return Response.json({results:[{id:block}]});
+    }
+    return base(url,opts);
+  };
+  const f=await fixture(t,{remoteServer:r});await f.bind();
+  const messageId=randomUUID();
+  f.app.db.prepare("INSERT INTO messages(id,conversation_id,direction,body,status,created) VALUES(?,?,'out','Segue','sent',?)").run(messageId,f.chat.id,Date.now());
+  const file=f.app.media.store('document','text/plain','orcamento.txt',Buffer.from('versao'));
+  f.app.media.link(messageId,file.id);
+  await f.action('/message-work',{messageId,workId:ids.work,version:(await f.view()).version});
+  const fields={kind:'document',messageId,workId:ids.work,clientId:ids.client,versionLabel:'R02',proposalId:proposal};
+  assert.equal((await f.action('/work-record',fields)).status,200);
+  await f.app.customerContext.processQueue(true);
+  assert.equal(changes.length,1);
+  f.app.db.prepare("UPDATE messages SET status='delivered' WHERE id=?").run(messageId);
+  await f.app.customerContext.processQueue(true);
+  assert.ok(changes.at(-1).url.endsWith('/blocks/'+block));
+  assert.match(JSON.stringify(changes.at(-1).body),/R02.*entregue/);
+});

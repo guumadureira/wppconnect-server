@@ -442,6 +442,26 @@ export function createCentral(config = process.env, transport = fetch, options =
         return reply(200,{available:state.available,checkedAt:state.checkedAt||null,
           source:state.source,diagnostic:globalContext.status()});
       }
+      if(url.pathname==='/api/reconciliation'&&req.method==='GET'){
+        const phoneCounts=new Map();
+        for(const row of all('SELECT phone FROM contacts')){const phone=normalizeContactPhone(row.phone);if(phone)phoneCounts.set(phone,(phoneCounts.get(phone)||0)+1);}
+        const rows=all(`SELECT c.id,c.name,c.phone,x.client_id,x.work_id,x.kind,x.last_error,
+          EXISTS(SELECT 1 FROM context_lookup_jobs j WHERE j.conversation_id=c.id AND j.state='error') AS lookup_error,
+          EXISTS(SELECT 1 FROM service_events e WHERE e.conversation_id=c.id AND e.sync_state IN ('error','uncertain')) AS sync_error,
+          EXISTS(SELECT 1 FROM work_records r WHERE r.conversation_id=c.id AND r.state IN ('error','uncertain')) AS record_error,
+          EXISTS(SELECT 1 FROM messages m JOIN message_media mm ON mm.message_id=m.id JOIN media a ON a.id=mm.media_id WHERE m.conversation_id=c.id AND a.kind='document' AND NOT EXISTS(SELECT 1 FROM message_works w WHERE w.message_id=m.id AND w.client_id=x.client_id)) AS document_pending,
+          (SELECT COUNT(*) FROM json_each(x.snapshot,'$.sections.works.rows')) AS works
+          FROM conversations c LEFT JOIN conversation_context x ON x.conversation_id=c.id ORDER BY c.updated DESC`);
+        return reply(200,rows.map(r=>({id:r.id,name:r.name,reasons:[
+          !r.client_id&&r.kind!=='comercial'?'Vincular cliente':null,
+          phoneCounts.get(normalizeContactPhone(r.phone))>1?'Telefone em mais de um cadastro':null,
+          r.lookup_error?'Revisar correspondência do contato':null,
+          !r.work_id&&r.works>0?'Escolher obra da conversa':null,
+          r.document_pending?'Documento sem obra':null,
+          r.sync_error||r.last_error?'Conferir sincronização do Notion':null,
+          r.record_error?'Conferir documento ou tarefa no Notion':null
+        ].filter(Boolean)})).filter(r=>r.reasons.length));
+      }
       if(url.pathname==='/api/notion/status'&&req.method==='GET')return reply(200,customerContext.status());
       if(url.pathname==='/api/notion/verify'&&req.method==='POST'){
         if(user.role!=='admin')fail(403,'Somente administradores podem verificar a integração.');
@@ -452,12 +472,17 @@ export function createCentral(config = process.env, transport = fetch, options =
         if(!customerContext.status().enabled)fail(503,'Configure a integração própria da central com o Notion antes de sincronizar.');
         await customerContext.processQueue(true);return reply(200,customerContext.status());
       }
-      const contextMatch=url.pathname.match(/^\/api\/conversations\/([^/]+)\/context(?:\/(lookup|link|refresh|client|requests|control)(?:\/([^/]+))?)?$/);
+      const contextMatch=url.pathname.match(/^\/api\/conversations\/([^/]+)\/context(?:\/(lookup|link|refresh|client|requests|control|message-work|work-record)(?:\/([^/]+))?)?$/);
       if(contextMatch){
         const c=get('SELECT * FROM conversations WHERE id=?',contextMatch[1]);if(!c)fail(404,'Conversa não encontrada.');
         const action=contextMatch[2],requestId=contextMatch[3];let result;
         if(!action&&req.method==='GET')return reply(200,{...customerContext.view(c.id),ai:ai.result(c.id)});
         if(!action&&req.method==='PATCH')result=await customerContext.save(c,body,user);
+        else if(['message-work','work-record'].includes(action)&&req.method==='POST'){
+          if(action==='message-work')await customerContext.workRecords.assign(c,body,user);
+          else await customerContext.workRecords.register(c,body,user);
+          result=customerContext.view(c.id);
+        }
         else if(action==='lookup'&&req.method==='POST')return reply(200,await customerContext.lookup(c,body.query||''));
         else if(action==='link'&&req.method==='POST')result=await customerContext.link(c,body,user);
         else if(action==='refresh'&&req.method==='POST')return reply(200,await customerContext.refresh(c));
