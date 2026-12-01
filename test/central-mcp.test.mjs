@@ -27,7 +27,7 @@ test('MCP exige credencial própria, origem válida e não aceita cookie como au
   assert.equal((await f.post(rpc,{},'GET')).status,405);
   const init=await(await f.post(rpc)).json();assert.equal(init.result.protocolVersion,'2025-06-18');
   assert.equal((await f.post({jsonrpc:'2.0',method:'notifications/initialized'})).status,202);
-  const list=await(await f.post({jsonrpc:'2.0',id:2,method:'tools/list'})).json();assert.equal(list.result.tools.length,14);
+  const list=await(await f.post({jsonrpc:'2.0',id:2,method:'tools/list'})).json();assert.equal(list.result.tools.length,15);
   assert.deepEqual(init.result.capabilities.resources,{});
   assert.ok(list.result.tools.find(x=>x.name==='confirmar_envio').annotations.destructiveHint);
   assert.equal((await fetch(f.base+'/api/state',{headers:{authorization:'Bearer '+key}})).status,401);
@@ -492,4 +492,29 @@ test('modo MCP somente leitura não anuncia nem executa operações de escrita',
     {tool:'preparar_envio',outcome:'error'}
   ]);
   assert.equal(f.calls.length,0);
+});
+test('arquivo local e resposta citada preservam destino, prévia e idempotência',async t=>{
+  const f=await fixture(t),chat=f.incoming();
+  const original=f.app.db.prepare('SELECT id FROM messages WHERE conversation_id=?').get(chat.id);
+  const args={telefone:phone,texto:'Segue documento',nome:'proposta.txt',mime:'text/plain',base64:Buffer.from('Proposta').toString('base64'),requestId:randomUUID(),responderA:original.id};
+  const d=(await f.tool('preparar_arquivo',args)).structuredContent;
+  assert.equal(d.anexo.origem,'arquivo_local');
+  assert.equal(d.referencia.mensagemMeta,'in-1');
+  assert.equal((await f.tool('preparar_arquivo',args)).structuredContent.envioId,d.envioId);
+  assert.equal((await f.tool('preparar_arquivo',{...args,nome:'outro.txt'})).isError,true);
+  assert.equal((await f.tool('preparar_envio',{telefone:phone,texto:'teste',requestId:randomUUID(),responderA:randomUUID()})).isError,true);
+  assert.equal(f.calls.length,0);
+  const text=(await f.tool('preparar_envio',{telefone:phone,texto:'Resposta',requestId:randomUUID(),responderA:original.id})).structuredContent;
+  await f.send(text);
+  assert.equal(JSON.parse(f.calls.at(-1).options.body).context.message_id,'in-1');
+});
+test('agenda Business preserva alteração manual e descarta evento antigo',async t=>{
+  const f=await fixture(t);
+  const sync=(name,stamp)=>f.app.intake({metadata:{phone_number_id:'fake-phone'},state_sync:[{type:'contact',action:'add',metadata:{timestamp:stamp},contact:{full_name:name,phone_number:phone}}]},'smb_app_state_sync');
+  sync('Novo',20);sync('Antigo',10);
+  const read=()=>f.app.db.prepare('SELECT name FROM contacts WHERE phone=?').get(phone).name;
+  assert.equal(read(),'Novo');
+  sync('Atualizado',30);assert.equal(read(),'Atualizado');
+  f.app.db.prepare('UPDATE contacts SET name=? WHERE phone=?').run('Manual',phone);
+  sync('Celular',40);assert.equal(read(),'Manual');
 });

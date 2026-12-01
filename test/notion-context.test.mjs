@@ -409,7 +409,7 @@ test('diagnostico registra tipos historicos sem importar mensagens ou contatos i
   assert.equal(f.app.db.prepare('SELECT COUNT(*) AS n FROM messages').get().n,initial);
   const status=(await f.request('/api/connection-status','GET',undefined,f.cookie)).body;
   assert.equal(status.historyBackfillImplemented,false);
-  assert.equal(status.contactSyncImplemented,false);
+  assert.equal(status.contactSyncImplemented,true);
   assert.equal(status.coexistenceObservations.find(x=>x.field==='history').deliveries,1);
   assert.equal(status.coexistenceObservations.find(x=>x.field==='smb_app_state_sync').deliveries,1);
 });

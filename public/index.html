@@ -561,7 +561,8 @@ function connectionDiagnostic(status){
       const event=observed[field];
       if(event)lines.push('Evento Meta observado — '+label+': '+event.deliveries+' entrega(s); última em '+formatDate(event.lastSeenAt)+'.');
     }
-    if(observed.history||observed.smb_app_state_sync)lines.push('A entrega de eventos de histórico ou contatos foi identificada, mas a importação automática desses dados ainda não foi habilitada. Não confunda recebimento do aviso com histórico recuperado.');
+    if(observed.history)lines.push('O WhatsApp comunicou um evento de histórico. A importação de conversas antigas é manual.');
+    if(observed.smb_app_state_sync)lines.push('A central recebeu eventos da agenda Business. Contatos com telefone válido são conciliados sem apagar o cadastro interno.');
   }
   if(w){
     lines.push('Observações desde o início desta execução: '+formatDate(w.startedAt)+'. Os contadores reiniciam com o servidor.');
