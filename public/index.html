@@ -37,7 +37,7 @@ const uid = () => globalThis.crypto?.randomUUID?.() || 'id-'+Date.now()+'-'+Math
 const formatTime = value => new Date(value).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'});
 const formatDate = value => new Date(value).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
 const initials = name => name.split(/\s+/).filter(Boolean).slice(0,2).map(s=>s[0]).join('').toUpperCase();
-let state, localMode=location.protocol==='file:', view='inbox', active=null, filter='open', query='', mobileChat=false, sending=false, currentAgent='a1', notified=new Set();
+let state, localMode=location.protocol==='file:', view='inbox', active=null, filter='all', query='', mobileChat=false, sending=false, currentAgent='a1', notified=new Set();
 let activeGroup=null;
 const groupDetails=new Map(),groupRequests=new Map();
 const storageKey='central-demonstracao-v1';
@@ -289,7 +289,7 @@ function inboxGroups(){
 function resetGroupInbox(){
   if(activeGroup)mobileChat=false;
   activeGroup=null;groupDetails.clear();groupRequests.clear();
-  if(filter==='groups')filter='open';
+  if(filter==='groups')filter='all';
 }
 function chooseGroup(id){
   if(!inboxGroups().some(group=>group.id===id))return;
@@ -791,7 +791,7 @@ function coexistenceDiagnostic(report){
 function auth(setupRequired){
   if(typeof resetOperatorChat==='function')resetOperatorChat();
   replyDrafts.clear();attachmentDrafts.clear();contextCache.clear();contextOpen.clear();notionDiagnostic=null;emojiOpen=false;
-  view='inbox';active=null;filter='open';query='';mobileChat=false;outgoingRequest=null;connectionReport=null;historyDays=7;expandedHistory.clear();
+  view='inbox';active=null;filter='all';query='';mobileChat=false;outgoingRequest=null;connectionReport=null;historyDays=7;expandedHistory.clear();
   $('#root').innerHTML='<main class="auth"><div class="brand"><img class="brand-wordmark" src="/assets/domum-wordmark-dark.png" alt="Domum Engenharia"></div><p class="auth-kicker">Central de atendimento</p><h1>'+(setupRequired?'Prepare sua central.':'Bem-vindo de volta.')+'</h1><p>'+(setupRequired?'Cadastre o primeiro administrador para começar.':'Entre com sua conta e escolha quem está atendendo.')+'</p><form id="auth-form">'+(setupRequired?'<label class="field">Nome na assinatura<input name="name" maxlength="80" autocomplete="name" required></label>':'')+'<label class="field">E-mail<input name="email" type="email" autocomplete="username" required></label><label class="field">Senha<input name="password" type="password" maxlength="512" autocomplete="'+(setupRequired?'new-password':'current-password')+'" required></label>'+(setupRequired?'<label class="field">Código de instalação<input name="setupToken" type="password" autocomplete="off"><small>Necessário para instalação remota.</small></label>':'')+(!setupRequired?'<label class="field">Quem está atendendo?<input name="signatureName" maxlength="80" autocomplete="name" placeholder="Seu nome para assinar as mensagens"><small>Se deixar vazio, será usado o nome cadastrado na conta.</small></label>':'')+'<button class="primary">'+(setupRequired?'Criar administrador':'Entrar')+'</button></form><p class="fineprint">A assinatura identifica quem está atendendo nesta sessão.</p><p class="fineprint"><a href="/sobre" target="_blank" rel="noopener">Domum Engenharia</a> · <a href="/privacidade" target="_blank" rel="noopener">Privacidade</a> · <a href="/exclusao-de-dados" target="_blank" rel="noopener">Exclusão de dados</a></p></main>';
   $('#auth-form').onsubmit=e=>{e.preventDefault();const button=e.submitter;button.disabled=true;act(async()=>{try{const data=Object.fromEntries(new FormData(e.target));if(setupRequired)await api('/api/setup','POST',data);await api('/api/login','POST',data);await refresh();}finally{button.disabled=false;}});};
 }

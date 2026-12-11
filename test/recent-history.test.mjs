@@ -50,6 +50,9 @@ test('filtro e histórico anterior preservam mensagens e deixam pendências anti
   `, context);
   assert.match(root.innerHTML, /Últimos 15 dias/);
   assert.doesNotMatch(root.innerHTML, /data-chat="c1"/);
+  assert.match(root.innerHTML, /data-filter="all" aria-pressed="true"/);
+  assert.match(root.innerHTML, /data-chat="c2"/);
+  vm.runInContext("filter='open';render();",context);
   assert.doesNotMatch(root.innerHTML, /data-chat="c2"/);
   assert.match(root.innerHTML, /data-chat="c3"/);
   assert.match(root.innerHTML, /id="show-older-messages"/);
