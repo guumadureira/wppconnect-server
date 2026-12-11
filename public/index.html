@@ -47,7 +47,7 @@ const contextCache=new Map(),contextOpen=new Set();
 const messageViewports=new Map(),panelViewports=new Map(),forceLatest=new Set();
 let conversationResizeObserver=null;
 let notionDiagnostic=null;
-let requestedConversation=null,navigationMissing=false;
+let requestedMessage=null,requestedConversation=null,navigationMissing=false;
 const contextKinds={atendimento:'Atendimento geral',orcamento:'Orçamento',andamento:'Andamento',documentos:'Documentação',alteracao:'Alteração ou problema',comercial:'Contato comercial/fornecedor',administrativo:'Administrativo',outro:'Outro assunto'};
 const requestStates=['Em atendimento','Aguardando contato','Aguardando equipe','Resolvida'];
 const contextPath=id=>'/api/conversations/'+encodeURIComponent(id)+'/context';
@@ -89,6 +89,79 @@ async function importHistory(){
   });
   fileInput.onchange=inspect;dateInput.onchange=inspect;
 }
+let reconciliationRows=null;
+const notionRefreshAttempts=new Map();
+async function openWorkContext(chatId){
+  let c=await loadContext(chatId);
+  if(c.client_id&&Date.now()-(c.checked_at||0)>60000&&Date.now()-(notionRefreshAttempts.get(chatId)||0)>60000){
+    notionRefreshAttempts.set(chatId,Date.now());
+    try{c=await api(contextPath(chatId)+'/refresh','POST',{});contextCache.set(chatId,c);}
+    catch(err){toast(err.message,true);}
+  }
+  return c;
+}
+function workCard(chat,c){
+  const sections=c.snapshot?.sections||{},works=sections.works?.rows||[];
+  const work=works.find(w=>w.id===c.work_id);
+  const related=key=>(sections[key]?.rows||[]).filter(r=>r.workIds?.includes(c.work_id));
+  const anchor=r=>'<a href="'+esc(r.url)+'" target="_blank" rel="noopener">'+esc(r.title)+'</a>';
+  const proposals=related('proposals'),tasks=related('tasks');
+  return '<section class="attachment-card"><h3>Obra da conversa</h3><p>'+ (work?anchor(work)+' · '+esc(work.status||'Etapa a conferir'):esc(c.work_id?'Obra vinculada. Atualize a consulta para ver os detalhes.':'Escolha a obra deste atendimento.'))+'</p><button id="choose-work">Escolher obra</button><p>Responsável pelo atendimento: '+esc(owner(chat))+'</p>'+
+    (work?'<p>Propostas vinculadas: '+(proposals.map(p=>anchor(p)+' · '+esc(p.status)).join(', ')||'nenhuma nesta consulta')+'</p><p>Atividades da obra: '+(tasks.map(t=>anchor(t)+(t.due?' · '+esc(t.due):'')+' · '+esc(t.status)).join(', ')||'nenhuma nesta consulta')+'</p>':'')+
+    (c.next_step?'<p>Próximo passo do atendimento: '+esc(c.next_step)+'</p>':'')+
+    '<small>'+(c.checked_at?'Última consulta ao Notion em '+formatDate(c.checked_at):'Aguardando consulta ao Notion')+'</small></section>';
+}
+function suggestedDeadline(message){
+  if(!message?.created)return '';
+  const words=(message.body||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+  const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Sao_Paulo',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(message.created);
+  const date=new Date(Date.UTC(...['year','month','day'].map((k,i)=>Number(parts.find(p=>p.type===k).value)-(i===1?1:0))));
+  const weekdays=['domingo','segunda','terca','quarta','quinta','sexta','sabado'];
+  const day=weekdays.findIndex(w=>new RegExp('\\b'+w+'\\b').test(words));
+  if(/\bamanha\b/.test(words))date.setUTCDate(date.getUTCDate()+1);
+  else if(day>=0)date.setUTCDate(date.getUTCDate()+((day-date.getUTCDay()+7)%7||7));
+  else if(!/\bhoje\b/.test(words))return '';
+  return date.toISOString().slice(0,10);
+}
+function workMessageActions(chat,m){
+  if(localMode||m.status==='imported')return '';
+  const c=contextCache.get(chat.id),link=c?.messageWorks?.find(w=>w.message_id===m.id);
+  const records=c?.workRecords?.filter(r=>r.message_id===m.id)||[];
+  const recordText=r=>{
+    const name=r.kind==='task'?r.payload.title:r.payload.file+' · '+r.payload.version;
+    const stateName=({pending:'na fila',sending:'sincronizando',synced:'registrado no Notion',error:'falha de sincronização',uncertain:'conferir no Notion'})[r.state]||r.state;
+    const remote=r.kind==='task'?r.remote_id:r.payload.proposal;
+    const label=remote?'<a href="https://www.notion.so/'+encodeURIComponent(remote.replace(/-/g,''))+'" target="_blank" rel="noopener">'+esc(name)+'</a>':esc(name);
+    return '<small>'+label+' · '+esc(stateName)+(r.error?' · '+esc(r.error):'')+'</small>';
+  };
+  const commitment=m.direction==='out'&&/\b(retorno|retornarei|enviarei|entregarei|vou (enviar|entregar|retornar)|te envio)\b/i.test(m.body||'')&&!records.some(r=>r.kind==='task');
+  return '<details><summary>'+esc((link?.work_name||'Obra e registros')+(commitment?' · Revisar possível tarefa':''))+'</summary><button data-assign-work="'+esc(m.id)+'">Vincular à obra</button> <button data-message-task="'+esc(m.id)+'">Criar tarefa</button> '+(m.attachment&&m.direction==='out'?'<button data-message-document="'+esc(m.id)+'">Registrar versão na proposta</button>':'')+records.map(recordText).join('')+'</details>';
+}
+async function workForm(messageId,action){
+  const id=active,c=await openWorkContext(id),works=c.snapshot?.sections?.works?.rows||[];
+  if(!c.client_id||!works.length)throw Error('Abra Cliente e histórico, vincule o cliente e consulte as obras no Notion.');
+  const link=c.messageWorks?.find(w=>w.message_id===messageId);
+  if(action==='assign'||!messageId){
+    const selected=link?.work_id||c.work_id;
+    modal(messageId?'Obra desta mensagem':'Obra da conversa','<label class="field">Obra<select name="workId" required><option value="">Selecione</option>'+works.map(w=>'<option value="'+esc(w.id)+'" '+(w.id===selected?'selected':'')+'>'+esc(w.title)+'</option>').join('')+'</select></label>','Salvar vínculo',async data=>{
+      const path=contextPath(id)+(messageId?'/message-work':'');
+      contextCache.set(id,await api(path,messageId?'POST':'PATCH',{messageId,workId:data.get('workId'),version:c.version,requestId:uid()}));render();
+    });return;
+  }
+  if(!link)throw Error('Primeiro use Vincular à obra nesta mensagem.');
+  const message=state.messages.find(m=>m.id===messageId&&m.conversation_id===id);
+  const isTask=action==='task';
+  const proposals=(c.snapshot?.sections?.proposals?.rows||[]).filter(p=>p.workIds?.includes(link.work_id));
+  if(!isTask&&!proposals.length)throw Error('Nenhuma proposta vinculada à obra na consulta atual do Notion.');
+  const fields=isTask?'<label class="field">Atividade<input required maxlength="160" name="title" value="'+esc((message?.body||'').slice(0,160))+'"></label><label class="field">Prazo<input type="date" name="due" value="'+esc(suggestedDeadline(message))+'" required></label><label class="field">Responsável<select name="ownerId" required>'+state.agents.filter(a=>a.active).map(a=>'<option value="'+esc(a.id)+'" '+(a.id===state.user.id?'selected':'')+'>'+esc(a.name)+'</option>').join('')+'</select></label>':'<label class="field">Proposta<select name="proposalId" required><option value="">Selecione</option>'+proposals.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.title)+'</option>').join('')+'</select></label><label class="field">Versão enviada<input name="versionLabel" maxlength="60" required></label>';
+  modal(isTask?'Confirmar tarefa no Notion':'Registrar documento na proposta','<p>'+esc(link.work_name)+'</p>'+fields,'Confirmar',async data=>{
+    contextCache.set(id,await api(contextPath(id)+'/work-record','POST',{...Object.fromEntries(data),kind:action,clientId:c.client_id,workId:link.work_id,messageId}));render();toast('Registro salvo na central para sincronização.');
+  });
+}
+function reconciliationView(){
+  return '<div class="cards"><div class="card full">'+(reconciliationRows===null?'Carregando pendências…':reconciliationRows.length?reconciliationRows.map(r=>'<div class="context-entry"><strong>'+esc(r.name)+'</strong><p>'+esc(r.reasons.join(' · '))+'</p><button data-reconcile="'+esc(r.id)+'">Revisar conversa</button></div>').join(''):'Nenhuma pendência identificada.')+'</div></div>';
+}
+
 function contextPanel(c){
   // The live /api/state snapshot overrides a separately loaded, possibly stale context cache.
   const cached=contextCache.get(c.id),mode=(state.contexts||[]).find(item=>item.conversation_id===c.id)?.mode||cached?.mode||'human';
@@ -98,6 +171,7 @@ function contextPanel(c){
     else{
       const snap=cached.snapshot,remoteIds=new Set(cached.history.map(item=>item.notion_page_id).filter(Boolean));
       body='<div class="context-actions"><button id="edit-context" type="button">Editar resumo e pendências</button><button id="add-service-request" type="button">Nova solicitação</button><button id="reload-context" type="button">Recarregar</button>'+(state.user.role==='admin'?'<button id="import-history" type="button">Importar histórico</button>':'')+'</div><p><strong>Cliente:</strong> '+(cached.client_id?'<a href="'+esc(cached.clientUrl)+'" target="_blank" rel="noopener">'+esc(cached.client_name)+'</a>':'Ainda não vinculado ao Notion')+'</p><div class="context-actions"><button id="find-notion-client" type="button">Buscar cliente no Notion</button>'+(state.user.role==='admin'?'<button id="create-notion-client" type="button">Criar cadastro inicial</button>':'')+(cached.client_id?'<button id="refresh-notion-context" type="button">Consultar situação no Notion</button>':'')+'</div>'+(cached.integration.enabled?'':'<p class="hint">O histórico pode ser registrado na central. A conexão própria com o Notion ainda precisa ser configurada.</p>')+'<p><strong>Assunto:</strong> '+esc(contextKinds[cached.kind]||cached.kind)+'</p><p class="context-text"><strong>Resumo:</strong> '+esc(cached.summary||'Ainda não registrado.')+'</p><p class="context-text"><strong>O que falta:</strong> '+esc(cached.missing||'Ainda não registrado.')+'</p><p class="context-text"><strong>Próximo passo:</strong> '+esc(cached.next_step||'Ainda não registrado.')+'</p>'+(cached.last_error?'<p class="hint">'+esc(cached.last_error)+' A consulta anterior pode estar desatualizada.</p>':'')+(cached.checked_at?'<small>Última consulta ao Notion: '+formatDate(cached.checked_at)+'</small>':'');
+      body=workCard(c,cached)+body;
       if(snap)body+='<div class="context-sources">'+Object.entries(snap.sections).map(([name,section])=>'<section><h3>'+esc(({works:'Trabalhos',proposals:'Propostas e contratos',projects:'Projetos e serviços',tasks:'Atividades'})[name]||name)+'</h3>'+(section.error?'<p>'+esc(section.error)+'</p>':!section.configured?'<p>Fonte ainda não configurada.</p>':section.rows.length?section.rows.map(row=>'<p><a href="'+esc(row.url)+'" target="_blank" rel="noopener">'+esc(row.title)+'</a> · '+esc(row.status||'Situação não informada')+(row.contract?' · Contrato: '+esc(row.contract):'')+(row.next?'<br>Próximo marco: '+esc(row.next):'')+'</p>').join(''):'<p>Nenhum registro encontrado nesta consulta.</p>')+(section.complete===false?'<small>Exibindo até 30 registros; consulte a base para os demais.</small>':'')+'</section>').join('')+'</div>';
       body+='<h3>Solicitações</h3>'+(cached.requests.length?cached.requests.map(item=>'<div class="context-entry"><strong>'+esc(item.title)+'</strong> · '+esc(item.status)+'<p>'+esc(item.missing||item.summary)+'</p><button type="button" data-edit-request="'+esc(item.id)+'">Atualizar situação</button></div>').join(''):'<p>Nenhuma solicitação registrada.</p>')+'<h3>Histórico do atendimento</h3>'+cached.history.map(item=>'<div class="context-entry"><small>'+formatDate(item.created)+' · '+esc(item.actor)+' · '+esc(item.qualification)+'</small><p class="context-text">'+esc(item.summary||'Atualização de contexto')+'</p><small>'+esc(({separate:'Registro comercial separado de clientes',waiting_link:'Aguardando vínculo com cliente',pending:'Na fila do Notion',sending:'Sincronizando',synced:'Registrado no Notion',error:'Sincronização pendente',uncertain:'Resultado a conferir no Notion'})[item.sync_state]||item.sync_state)+'</small>'+(item.sync_error?'<p>'+esc(item.sync_error)+'</p>':'')+(item.notionUrl?' · <a href="'+esc(item.notionUrl)+'" target="_blank" rel="noopener">Abrir registro</a>':'')+'</div>').join('');
       if(cached.ai)body+='<h3>Última etapa da IA</h3><p>'+esc(cached.ai.handoff||cached.ai.error||cached.ai.result?.summary||cached.ai.state)+'</p>'+(cached.ai.result?.missing?'<p>Falta: '+esc(cached.ai.result.missing)+'</p>':'')+(cached.ai.result?.nextStep?'<p>Próximo passo: '+esc(cached.ai.result.nextStep)+'</p>':'');
@@ -278,11 +352,16 @@ async function refresh(){
   state=await api('/api/state');
   if(requestedConversation){
     const requested=state.conversations.find(item=>item.id===requestedConversation);
-    if(requested){if(!conversationsInPeriod([requested],state.messages,historyDays).length)historyDays=0;active=requested.id;filter=requested.status;inboxFocus='all';view='inbox';mobileChat=true;navigationMissing=false;}
+    if(requested){if(requestedMessage)historyDays=0;if(!conversationsInPeriod([requested],state.messages,historyDays).length)historyDays=0;active=requested.id;filter=requested.status;inboxFocus='all';view='inbox';mobileChat=true;navigationMissing=false;}
     else{active=null;navigationMissing=true;mobileChat=false;}
     requestedConversation=null;
   }
-  if(!active&&!navigationMissing)active=state.conversations[0]?.id;if(active&&contextOpen.has(active))await loadContext(active);render();
+  if(!active&&!navigationMissing)active=state.conversations[0]?.id;if(active&&contextOpen.has(active))await openWorkContext(active);if(view==='reconciliation')reconciliationRows=await api('/api/reconciliation');render();
+  if(requestedMessage&&active){
+    const item=Array.from(document.querySelectorAll('[data-message-id]')).find(el=>el.dataset.messageId===requestedMessage);
+    if(item){item.scrollIntoView({block:'center'});item.style.outline='2px solid var(--green)';}
+    requestedMessage=null;
+  }
 }
 function toast(message,error=false){const box=$('#toast');box.textContent=message;box.className='toast'+(error?' error':'');box.hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>box.hidden=true,5500);}
 function modal(title,content,button,callback){
@@ -343,13 +422,13 @@ function render(){
   const focused=document.activeElement;
   const focusState=focused?.id&&/^(INPUT|TEXTAREA|SELECT)$/.test(focused.tagName||'')?{id:focused.id,chatId:focused.dataset?.chatId,start:focused.selectionStart,end:focused.selectionEnd,direction:focused.selectionDirection,scrollTop:focused.scrollTop}:null;
   const draft=$('#reply');if(draft?.dataset.chatId)replyDrafts.set(draft.dataset.chatId,draft.value);
-  const t={assistant:['Assistente interno','Comande o agente do Notion e prepare documentos.'],contacts:['Contatos da Domum.','Organize os clientes e abra a conversa certa.'],inbox:['Conversas','Acompanhe e responda seus clientes.'],reminders:['Nenhum retorno esquecido.','Acompanhe os clientes que precisam de atenção.'],team:['Uma equipe. Cada um com seu nome.','Configure os atendentes e as assinaturas das mensagens.'],connection:['Conexão com o WhatsApp.','Acompanhe o recebimento e as etapas para ativar a integração.']}[view];
-  const labels={assistant:'Assistente interno',inbox:'Atendimento',contacts:'Contatos',reminders:'Lembretes',team:'Equipe',connection:'Conexão'};
+  const t={reconciliation:['Conciliação','Revise vínculos e pendências de sincronização.'],assistant:['Assistente interno','Comande o agente do Notion e prepare documentos.'],contacts:['Contatos da Domum.','Organize os clientes e abra a conversa certa.'],inbox:['Conversas','Acompanhe e responda seus clientes.'],reminders:['Nenhum retorno esquecido.','Acompanhe os clientes que precisam de atenção.'],team:['Uma equipe. Cada um com seu nome.','Configure os atendentes e as assinaturas das mensagens.'],connection:['Conexão com o WhatsApp.','Acompanhe o recebimento e as etapas para ativar a integração.']}[view];
+  const labels={reconciliation:'Conciliação',assistant:'Assistente interno',inbox:'Atendimento',contacts:'Contatos',reminders:'Lembretes',team:'Equipe',connection:'Conexão'};
   const restoreAudio=preserveAudioPlayers();
   try{
-  $('#root').innerHTML='<div class="app '+(mobileChat&&view==='inbox'?'chat-open ':'')+(sidebarCollapsed?'sidebar-collapsed':'')+'"><aside class="sidebar" id="main-navigation"><div class="brand"><span class="brand-full"><img class="brand-wordmark" src="/assets/domum-wordmark-light.png" alt="Domum Engenharia"><small>CENTRAL DE ATENDIMENTO</small></span><img class="brand-compact" src="/assets/domum-symbol.png" alt="Domum Engenharia"></div><nav aria-label="Navegação principal">'+navItem('inbox','inbox','Conversas')+navItem('contacts','contacts','Contatos')+navItem('assistant','assistant','Assistente interno')+navItem('reminders','reminders','Lembretes')+navItem('team','team','Equipe')+navItem('connection','connection','Conexão')+'</nav>'+activitySummary()+'<div class="aside-foot"><strong>Domum Engenharia</strong>Clareza em cada atendimento.</div></aside><main class="main" data-view="'+view+'"><header class="topbar"><button id="toggle-sidebar" type="button" aria-controls="main-navigation" aria-expanded="'+(!sidebarCollapsed)+'" aria-label="'+(sidebarCollapsed?'Expandir menu':'Recolher menu')+'" title="'+(sidebarCollapsed?'Expandir menu':'Recolher menu')+'">☰</button><div class="workspace-path">'+uiIcon('inbox')+'<span class="eyebrow">CENTRAL DOMUM</span><span class="path-separator">/</span><span class="workspace-section">'+labels[view]+'</span></div><div class="profile"><button id="incoming-alerts" type="button">Ativar avisos</button><span class="avatar small">'+esc(initials(signedName()))+'</span><div>'+(localMode?'<small>Simular atendente</small><select id="demo-agent" aria-label="Simular atendente">'+state.agents.map(a=>'<option value="'+esc(a.id)+'" '+(a.id===state.user.id?'selected':'')+'>'+esc(a.name)+'</option>').join('')+'</select>':'<strong>'+esc(signedName())+'</strong><small>'+esc(state.user.email)+'</small>')+'</div>'+(!localMode?'<button id="change-signature">Trocar atendente</button><button id="logout">Sair</button>':'')+'</div></header><div class="intro"><div><h1>'+esc(t[0])+'</h1><p>'+esc(t[1])+'</p></div>'+(state.mode==='demo'?'<button id="simulate">＋ Simular cliente</button>':'')+'</div>'+(state.mode==='demo'?'<div class="notice"><span>Demonstração · Nenhuma mensagem é enviada ao WhatsApp.</span><button id="view-connection">Ver conexão</button></div>':'')+'<section id="view-content">'+(view==='inbox'?inbox():view==='contacts'?contactsView():view==='team'?team():view==='reminders'?reminders():view==='assistant'?operatorChatView():connection())+'</section></main></div>';
+  $('#root').innerHTML='<div class="app '+(mobileChat&&view==='inbox'?'chat-open ':'')+(sidebarCollapsed?'sidebar-collapsed':'')+'"><aside class="sidebar" id="main-navigation"><div class="brand"><span class="brand-full"><img class="brand-wordmark" src="/assets/domum-wordmark-light.png" alt="Domum Engenharia"><small>CENTRAL DE ATENDIMENTO</small></span><img class="brand-compact" src="/assets/domum-symbol.png" alt="Domum Engenharia"></div><nav aria-label="Navegação principal">'+navItem('inbox','inbox','Conversas')+(!localMode?navItem('reconciliation','reminders','Conciliação'):'')+navItem('contacts','contacts','Contatos')+(state.user.role==='admin'&&state.internalTools?.groupsEnabled===true?'<a class="nav" href="/grupos" aria-label="Grupos" style="text-decoration:none"><span class="navicon">'+uiIcon('team')+'</span><span class="navtext">Grupos</span></a>':'')+navItem('assistant','assistant','Assistente interno')+navItem('reminders','reminders','Lembretes')+navItem('team','team','Equipe')+navItem('connection','connection','Conexão')+'</nav>'+activitySummary()+'<div class="aside-foot"><strong>Domum Engenharia</strong>Clareza em cada atendimento.</div></aside><main class="main" data-view="'+view+'"><header class="topbar"><button id="toggle-sidebar" type="button" aria-controls="main-navigation" aria-expanded="'+(!sidebarCollapsed)+'" aria-label="'+(sidebarCollapsed?'Expandir menu':'Recolher menu')+'" title="'+(sidebarCollapsed?'Expandir menu':'Recolher menu')+'">☰</button><div class="workspace-path">'+uiIcon('inbox')+'<span class="eyebrow">CENTRAL DOMUM</span><span class="path-separator">/</span><span class="workspace-section">'+labels[view]+'</span></div><div class="profile"><button id="incoming-alerts" type="button">Ativar avisos</button><span class="avatar small">'+esc(initials(signedName()))+'</span><div>'+(localMode?'<small>Simular atendente</small><select id="demo-agent" aria-label="Simular atendente">'+state.agents.map(a=>'<option value="'+esc(a.id)+'" '+(a.id===state.user.id?'selected':'')+'>'+esc(a.name)+'</option>').join('')+'</select>':'<strong>'+esc(signedName())+'</strong><small>'+esc(state.user.email)+'</small>')+'</div>'+(!localMode?'<button id="change-signature">Trocar atendente</button><button id="logout">Sair</button>':'')+'</div></header><div class="intro"><div><h1>'+esc(t[0])+'</h1><p>'+esc(t[1])+'</p></div>'+(state.mode==='demo'?'<button id="simulate">＋ Simular cliente</button>':'')+'</div>'+(state.mode==='demo'?'<div class="notice"><span>Demonstração · Nenhuma mensagem é enviada ao WhatsApp.</span><button id="view-connection">Ver conexão</button></div>':'')+'<section id="view-content">'+(view==='inbox'?inbox():view==='reconciliation'?reconciliationView():view==='contacts'?contactsView():view==='team'?team():view==='reminders'?reminders():view==='assistant'?operatorChatView():connection())+'</section></main></div>';
   }finally{restoreAudio();}
-  document.querySelectorAll('button[data-view]').forEach(b=>b.onclick=()=>{view=b.dataset.view;render();if(view==='assistant')act(()=>loadOperatorChat());});
+  document.querySelectorAll('button[data-view]').forEach(b=>b.onclick=()=>{view=b.dataset.view;render();if(view==='reconciliation')act(async()=>{reconciliationRows=await api('/api/reconciliation');render();});if(view==='assistant')act(()=>loadOperatorChat());});
   if(typeof bindOperatorChat==='function')bindOperatorChat();
   document.querySelectorAll('[data-inbox-focus]').forEach(b=>b.onclick=()=>focusInbox(b.dataset.inboxFocus));
   $('#clear-inbox-focus')?.addEventListener('click',()=>{inboxFocus='all';render();});
@@ -384,7 +463,7 @@ function chat(c){
   const allMessages=state.messages.filter(m=>m.conversation_id===c.id);
   const cutoff=Date.now()-historyDays*86400000;
   const messages=historyDays&&!expandedHistory.has(c.id)?allMessages.filter(m=>m.created>=cutoff):allMessages;
-  return '<header class="chat-head"><button class="mobile-back" id="back" aria-label="Voltar para conversas">←</button><span class="avatar">'+esc(initials(c.name))+'</span><div class="contact"><strong>'+esc(c.name)+'</strong><span>'+esc(c.phone)+'</span></div><a href="https://wa.me/'+encodeURIComponent(c.phone)+'" target="_blank" rel="noopener">Abrir no WhatsApp</a><button id="followup">Agendar retorno</button><button id="close-chat">'+(c.status==='open'?'Concluir':'Reabrir')+'</button></header><div class="chat-tools"><label>Responsável <select id="owner" aria-label="Responsável"><option value="">Sem responsável</option>'+state.agents.map(a=>'<option value="'+esc(a.id)+'" '+(a.id===c.owner_id?'selected':'')+'>'+esc(a.name)+'</option>').join('')+'</select></label><button id="save-contact">'+((state.contacts||[]).some(contact=>contact.id===c.contact_id||contact.phone===c.phone)?'Editar contato':'Salvar contato')+'</button><span>'+badge(c)+'</span></div>'+contextPanel(c)+(!c.last_inbound&&state.mode==='live'?'<div class="hint">Contato salvo. Para o primeiro envio pela API é necessário um modelo aprovado pela Meta. Você pode iniciar pelo aplicativo em Abrir no WhatsApp. Quando o cliente responder, atenda por aqui.</div>':'')+(c.followup_at?'<div class="return-strip"><span>Retorno: '+formatDate(c.followup_at)+'</span><button id="remove-followup">Remover retorno</button></div>':'')+'<div class="messages" data-conversation-id="'+esc(c.id)+'" role="log" aria-label="Mensagens">'+(messages.length<allMessages.length?'<div class="history-note">Exibindo as mensagens dos últimos '+historyDays+' dias.<br><button type="button" id="show-older-messages">Ver mensagens anteriores ('+(allMessages.length-messages.length)+')</button></div>':'')+messages.map(m=>'<div data-message-id="'+esc(m.id)+'" class="message '+(m.direction==='out'?'out ':'')+esc(m.status)+'">'+messageText(m)+(m.agent_name==='Domum · IA'?'<small> · Domum · IA</small>':'')+attachmentMarkup(m.attachment,'message:'+c.id+':'+m.id)+(m.transcription?'<details><summary>Transcrição automática</summary><p>'+esc(m.transcription)+'</p></details>':'')+'<time>'+formatTime(m.created)+' · '+esc(({imported:'histórico importado',simulated:'simulado',received:'recebida',sent:'enviada',delivered:'entregue',read:'lida',failed:'falhou',unknown:'envio não confirmado',sending:'enviando'})[m.status]||m.status)+'</time></div>').join('')+'</div><form id="reply-form" class="composer">'+(c.status==='closed'?'<div class="return-strip"><span>Conversa concluída. Reabra para escrever.</span><button id="reopen-compose" type="button">Reabrir para responder</button></div>':'')+'<div class="signature">Assinando como '+esc(signedName())+':</div><div class="emoji-toolbar"><button id="emoji-toggle" type="button" aria-label="Adicionar emoji" aria-controls="emoji-picker" aria-expanded="'+emojiOpen+'" '+(c.status==='closed'||sending?'disabled':'')+'>☺ Emojis</button><div id="emoji-picker" class="emoji-picker" aria-label="Emojis" '+(emojiOpen?'':'hidden')+'>'+emojiChoices.map(emoji=>'<button type="button" data-emoji="'+esc(emoji)+'" aria-label="Inserir '+esc(emoji)+'">'+emoji+'</button>').join('')+'</div></div>'+attachmentPreview(c)+'<div class="compose-row"><textarea id="reply" data-chat-id="'+esc(c.id)+'" aria-label="Sua mensagem" placeholder="Escreva sua mensagem..." maxlength="3900" '+(c.status==='closed'?'disabled':'')+'>'+esc(replyDrafts.get(c.id)||'')+'</textarea><button type="submit" class="primary" '+(c.status==='closed'||sending?'disabled':'')+'>Enviar</button></div><footer><label class="enter-preference"><input id="enter-sends" type="checkbox" '+(sendWithEnter?'checked':'')+'> Enter envia · Shift+Enter quebra linha</label><span>'+esc(state.mode==='demo'?'Envio simulado':'Janela de resposta: 24 horas')+'</span></footer></form>';
+  return '<header class="chat-head"><button class="mobile-back" id="back" aria-label="Voltar para conversas">←</button><span class="avatar">'+esc(initials(c.name))+'</span><div class="contact"><strong>'+esc(c.name)+'</strong><span>'+esc(c.phone)+'</span></div><a href="https://wa.me/'+encodeURIComponent(c.phone)+'" target="_blank" rel="noopener">Abrir no WhatsApp</a><button id="followup">Agendar retorno</button><button id="close-chat">'+(c.status==='open'?'Concluir':'Reabrir')+'</button></header><div class="chat-tools"><label>Responsável <select id="owner" aria-label="Responsável"><option value="">Sem responsável</option>'+state.agents.map(a=>'<option value="'+esc(a.id)+'" '+(a.id===c.owner_id?'selected':'')+'>'+esc(a.name)+'</option>').join('')+'</select></label><button id="save-contact">'+((state.contacts||[]).some(contact=>contact.id===c.contact_id||contact.phone===c.phone)?'Editar contato':'Salvar contato')+'</button><span>'+badge(c)+'</span></div>'+contextPanel(c)+(!c.last_inbound&&state.mode==='live'?'<div class="hint">Contato salvo. Para o primeiro envio pela API é necessário um modelo aprovado pela Meta. Você pode iniciar pelo aplicativo em Abrir no WhatsApp. Quando o cliente responder, atenda por aqui.</div>':'')+(c.followup_at?'<div class="return-strip"><span>Retorno: '+formatDate(c.followup_at)+'</span><button id="remove-followup">Remover retorno</button></div>':'')+'<div class="messages" data-conversation-id="'+esc(c.id)+'" role="log" aria-label="Mensagens">'+(messages.length<allMessages.length?'<div class="history-note">Exibindo as mensagens dos últimos '+historyDays+' dias.<br><button type="button" id="show-older-messages">Ver mensagens anteriores ('+(allMessages.length-messages.length)+')</button></div>':'')+messages.map(m=>'<div data-message-id="'+esc(m.id)+'" class="message '+(m.direction==='out'?'out ':'')+esc(m.status)+'">'+messageText(m)+workMessageActions(c,m)+(m.agent_name==='Domum · IA'?'<small> · Domum · IA</small>':'')+attachmentMarkup(m.attachment,'message:'+c.id+':'+m.id)+(m.transcription?'<details><summary>Transcrição automática</summary><p>'+esc(m.transcription)+'</p></details>':'')+'<time>'+formatTime(m.created)+' · '+esc(({imported:'histórico importado',simulated:'simulado',received:'recebida',sent:'enviada',delivered:'entregue',read:'lida',failed:'falhou',unknown:'envio não confirmado',sending:'enviando'})[m.status]||m.status)+'</time></div>').join('')+'</div><form id="reply-form" class="composer">'+(c.status==='closed'?'<div class="return-strip"><span>Conversa concluída. Reabra para escrever.</span><button id="reopen-compose" type="button">Reabrir para responder</button></div>':'')+'<div class="signature">Assinando como '+esc(signedName())+':</div><div class="emoji-toolbar"><button id="emoji-toggle" type="button" aria-label="Adicionar emoji" aria-controls="emoji-picker" aria-expanded="'+emojiOpen+'" '+(c.status==='closed'||sending?'disabled':'')+'>☺ Emojis</button><div id="emoji-picker" class="emoji-picker" aria-label="Emojis" '+(emojiOpen?'':'hidden')+'>'+emojiChoices.map(emoji=>'<button type="button" data-emoji="'+esc(emoji)+'" aria-label="Inserir '+esc(emoji)+'">'+emoji+'</button>').join('')+'</div></div>'+attachmentPreview(c)+'<div class="compose-row"><textarea id="reply" data-chat-id="'+esc(c.id)+'" aria-label="Sua mensagem" placeholder="Escreva sua mensagem..." maxlength="3900" '+(c.status==='closed'?'disabled':'')+'>'+esc(replyDrafts.get(c.id)||'')+'</textarea><button type="submit" class="primary" '+(c.status==='closed'||sending?'disabled':'')+'>Enviar</button></div><footer><label class="enter-preference"><input id="enter-sends" type="checkbox" '+(sendWithEnter?'checked':'')+'> Enter envia · Shift+Enter quebra linha</label><span>'+esc(state.mode==='demo'?'Envio simulado':'Janela de resposta: 24 horas')+'</span></footer></form>';
 }
 function contactsView(){
   const contacts=(state.contacts||[]).filter(contact=>(contact.name+' '+contact.phone+' '+contact.email).toLowerCase().includes(contactQuery.toLowerCase()));
@@ -461,9 +540,16 @@ let outgoingRequest=null;
 let connectionReport=null;
 let coexistenceReview=null;
 function bindView(){
+  $('#choose-work')?.addEventListener('click',()=>act(()=>workForm(null,'assign')));
+  for(const [attr,action] of [['data-assign-work','assign'],['data-message-task','task'],['data-message-document','document']]){
+    document.querySelectorAll('['+attr+']').forEach(b=>b.onclick=()=>act(()=>workForm(b.getAttribute(attr),action)));
+  }
+  document.querySelectorAll('[data-reconcile]').forEach(b=>b.onclick=()=>act(async()=>{
+    const id=b.dataset.reconcile;contextOpen.add(id);await openWorkContext(id);chooseConversation(id);
+  }));
   $('#import-history')?.addEventListener('click',()=>act(importHistory));
   $('#sync-suppliers')?.addEventListener('click',()=>act(async()=>{await api('/api/suppliers/sync','POST',{});await refresh();toast('Fila de fornecedores conferida. Veja o resultado na conexão.');}));
-  $('#open-customer-context')?.addEventListener('click',()=>act(async()=>{if(localMode){toast('Entre na central conectada ao servidor para consultar o contexto.');return;}const id=active;if(contextOpen.has(id))contextOpen.delete(id);else{contextOpen.add(id);await loadContext(id);}render();}));
+  $('#open-customer-context')?.addEventListener('click',()=>act(async()=>{if(localMode){toast('Entre na central conectada ao servidor para consultar o contexto.');return;}const id=active;if(contextOpen.has(id))contextOpen.delete(id);else{contextOpen.add(id);await openWorkContext(id);}render();}));
   $('#simulate-attendance')?.addEventListener('click',()=>modal('Ensaio sem consumo','<p>Use uma mensagem fictícia. Este roteiro não chama o modelo nem altera conversas.</p><label class="field">Mensagem<textarea name="message" maxlength="2000" required>Olá! Preciso de um projeto em Maringá.</textarea></label>','Ver roteiro',async data=>{aiDemoResult=await api('/api/ai/simulate','POST',{message:String(data.get('message'))});render();}));
   $('#edit-context')?.addEventListener('click',()=>act(contextEdit));
   $('#add-service-request')?.addEventListener('click',()=>act(()=>serviceRequestForm()));
@@ -561,7 +647,8 @@ function connectionDiagnostic(status){
       const event=observed[field];
       if(event)lines.push('Evento Meta observado — '+label+': '+event.deliveries+' entrega(s); última em '+formatDate(event.lastSeenAt)+'.');
     }
-    if(observed.history||observed.smb_app_state_sync)lines.push('A entrega de eventos de histórico ou contatos foi identificada, mas a importação automática desses dados ainda não foi habilitada. Não confunda recebimento do aviso com histórico recuperado.');
+    if(observed.history)lines.push('O WhatsApp comunicou um evento de histórico. A importação de conversas antigas é manual.');
+    if(observed.smb_app_state_sync)lines.push('A central recebeu eventos da agenda Business. Contatos com telefone válido são conciliados sem apagar o cadastro interno.');
   }
   if(w){
     lines.push('Observações desde o início desta execução: '+formatDate(w.startedAt)+'. Os contadores reiniciam com o servidor.');
@@ -592,7 +679,7 @@ function auth(setupRequired){
   $('#auth-form').onsubmit=e=>{e.preventDefault();const button=e.submitter;button.disabled=true;act(async()=>{try{const data=Object.fromEntries(new FormData(e.target));if(setupRequired)await api('/api/setup','POST',data);await api('/api/login','POST',data);await refresh();}finally{button.disabled=false;}});};
 }
 async function boot(){
-  const requested=new URLSearchParams(location.search).get('conversation');if(requested)requestedConversation=requested;
+  const params=new URLSearchParams(location.search);requestedMessage=params.get('message');const requested=params.get('conversation');if(requested)requestedConversation=requested;
   if(localMode){loadDemo();return;}
   try{const session=await api('/api/session');if(session.user)await refresh();else{state=null;auth(session.setupRequired);}}
   catch(e){

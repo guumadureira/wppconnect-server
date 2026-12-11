@@ -1,6 +1,6 @@
 # Piloto privado de leitura de grupos existentes
 
-Estado: preparação em branch isolada, **sem deploy, sem aparelho vinculado e sem teste real**. Requisito autorizado por Gustavo em 11/11/2026: preparar piloto WPPConnect para grupos selecionados, sem respostas automáticas. A validação de contexto Notion e o envio pelo ChatGPT/Notion continuam frentes separadas.
+Em 11/11/2026, a preparação original foi feita em branch isolada, com validação simulada. O recurso começa desligado em cada instância e requer configuração explícita do coletor e do receptor. A validação de contexto Notion e o envio pelo ChatGPT/Notion continuam frentes separadas.
 
 ## O que está incluído
 
@@ -31,11 +31,16 @@ O piloto **não fornece contexto de grupos à IA nem sincroniza Notion**. Valida
 | `GROUP_COLLECTOR_ENABLED` | `true` somente no computador piloto |
 | `GROUP_PILOT_SESSION` | Nome exclusivo e idêntico no receptor e coletor |
 | `GROUP_PILOT_EXPECTED_ACCOUNT` | WID exato da conta autorizada, como identificador `@c.us` ou `@lid`; comparar antes de coletar |
+| `GROUP_PILOT_DISCOVERY_NAME` | Nome exato de um único grupo interno autorizado, usado somente na descoberta |
+| `GROUP_PILOT_PRIVATE_DIR` | Diretório privado fora de sincronização; no Windows, verificar que as permissões de acesso se restringem ao usuário responsável |
+| `GROUP_PILOT_CHROME_PATH` | Caminho do executável Chrome instalado, quando a descoberta automática não for adequada |
 | `GROUP_PILOT_KEY` | Credencial aleatória exclusiva de pelo menos 32 caracteres, entregue por canal privado |
 | `GROUP_PILOT_TARGET` | URL HTTPS do ensaio terminada em `/webhooks/group-pilot`; HTTP somente loopback |
 | `GROUP_PILOT_BINDINGS_JSON` | Array de objetos `jid` e `groupId`; no máximo 20, começar com 1 |
 
-5. Para descobrir o ID externo após autorização do pareamento, executar no diretório privado `node --env-file=.env collector.mjs --discover`. Esse modo lê somente os nomes/IDs dos grupos para `private/groups.json`, não começa captura nem envia ao receptor. QR temporário em `private/pairing.png`, somente local, removido ao concluir. Escolher o JID do grupo autorizado; não copiar a lista inteira ao Notion ou ao chat. `getAllGroups` é API documentada mas depreciada no SDK atual; validar compatibilidade no ensaio.
+Quando um vínculo inclui `name`, o receptor cadastra o grupo com o UUID configurado, dentro de uma transação. Uma divergência com grupo cadastrado interrompe o início do receptor. Use um UUID novo para cada grupo em uma nova instância. O coletor conserva filas separadas para o receptor local e cada endereço HTTPS, inclusive na troca para produção.
+
+5. Para descobrir o ID externo após autorização do pareamento, executar `node --env-file=.env collector.mjs --discover` no diretório do coletor. Em um subdiretório privado específico para a sessão e a conta, o modo grava somente o nome e o ID do grupo selecionado em `groups.json`. O QR temporário fica em `pairing.png` no mesmo diretório e é removido ao concluir. A descoberta encerra antes de iniciar a captura.
 6. Configurar a mesma lista e credencial no **receptor isolado**, mais `GROUP_PILOT_ENABLED=true` e a sessão. O grupo local precisa existir no banco do ensaio. Reiniciar apenas a instância do ensaio.
 7. Iniciar `npm start` dentro de `pilot/wppconnect` e acompanhar `/grupos`. Para apenas importar TXT, manter `GROUP_PILOT_ENABLED` desligado. O início padrão da raiz nunca inicia o SDK nem solicita QR.
 

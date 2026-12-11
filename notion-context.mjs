@@ -1,3 +1,4 @@
+import {createWorkRecords} from './work-records.mjs';
 import { randomUUID } from 'node:crypto';
 import {samePhone,canonicalPhone} from './contact-phone.mjs';
 
@@ -89,7 +90,7 @@ export function createNotionContext(db,config,transport,options={}){
   }
   function localView(id){
     const c=context(id),snapshot=c.snapshot?JSON.parse(c.snapshot):null;
-    return {...c,snapshot,discovery:get('SELECT state,error FROM context_lookup_jobs WHERE conversation_id=?',id)||null,clientUrl:c.client_id?url(c.client_id):null,history:all('SELECT id,request_id,kind,summary,missing,next_step,status,qualification,actor,source,message_id,created,sync_state,sync_error,notion_page_id FROM service_events WHERE conversation_id=? ORDER BY created DESC,rowid DESC LIMIT 40',id).map(e=>({...e,notionUrl:e.notion_page_id?url(e.notion_page_id):null})),requests:all('SELECT * FROM service_requests WHERE conversation_id=? ORDER BY updated DESC LIMIT 100',id),integration:status()};
+    return {...c,snapshot,messageWorks:workRecords.links(id),workRecords:workRecords.records(id),discovery:get('SELECT state,error FROM context_lookup_jobs WHERE conversation_id=?',id)||null,clientUrl:c.client_id?url(c.client_id):null,history:all('SELECT id,request_id,kind,summary,missing,next_step,status,qualification,actor,source,message_id,created,sync_state,sync_error,notion_page_id FROM service_events WHERE conversation_id=? ORDER BY created DESC,rowid DESC LIMIT 40',id).map(e=>({...e,notionUrl:e.notion_page_id?url(e.notion_page_id):null})),requests:all('SELECT * FROM service_requests WHERE conversation_id=? ORDER BY updated DESC LIMIT 100',id),integration:status()};
   }
   function status(){return {automaticContacts:automaticContacts(),pendingContacts:all("SELECT state,error FROM context_lookup_jobs WHERE state IN ('pending','error')"),enabled:enabled(),configured:configured(),missing:required.filter(name=>!present(name)),invalid:invalidSources(),activationPending:!activated(),aiEnabled:!!options.aiEnabled?.(),summaryEnabled:summaryEnabled(),pendingSummaries:get("SELECT COUNT(*) AS n FROM notion_client_summaries WHERE state IN ('pending','error')").n,summaryErrors:all("SELECT error FROM notion_client_summaries WHERE state='error' ORDER BY updated DESC LIMIT 3").map(r=>r.error),optionalSources:Object.fromEntries(Object.entries(sources).filter(([k])=>!['clients','history'].includes(k)).map(([k,v])=>[k,!!v])),pendingEvents:get("SELECT COUNT(*) AS n FROM service_events WHERE sync_state IN ('pending','error')").n,uncertainEvents:get("SELECT COUNT(*) AS n FROM service_events WHERE sync_state='uncertain'").n};}
   let stopped=false,serial=Promise.resolve(),nextAt=0,retryUntil=0;const interval=options.requestIntervalMs??350;
@@ -149,6 +150,7 @@ export function createNotionContext(db,config,transport,options={}){
       addEvent(conversation.id,{key:eventKey,kind:'cliente',summary:'Cliente vinculado: '+selected.name+(actor===systemActor?'. Nome de exibição do WhatsApp, ainda não confirmado pelo contato.':'')+(reason?' — '+reason:''),actor:actor.signatureName,source:actor===aiActor?'IA':actor===systemActor?'Sistema':'Atendente',qualification:actor===aiActor||actor===systemActor?'Informado':'Confirmado'});
     });return localView(conversation.id);
   }
+  const workRecords=createWorkRecords(db,{api,query,sources,context,checkParent,uuid,addEvent,origin:()=>config.PUBLIC_ORIGIN||config.RENDER_EXTERNAL_URL||'',fail});
   const refreshing=new Map();
   async function attendanceExcerpt(clientId){
     const accepted=new Set(['contexto básico de atendimento','contexto para atendimento','atendimento']);
@@ -262,7 +264,7 @@ export function createNotionContext(db,config,transport,options={}){
           if(!sources[name]){snapshot.sections[name]={configured:false,rows:[]};continue;}
           try{
             const r=await query(sources[name],{property:'Cliente cadastrado',relation:{contains:c.client_id}},{maxPages:1,pageSize:30});
-            snapshot.sections[name]={configured:true,complete:r.complete,rows:r.rows.map(p=>({id:uuid(p.id),url:url(p.id),title:value(p,title),status:value(p,state),due:due?value(p,due):null,...(name==='projects'?{next:value(p,'Próximo marco')}:{}),...(name==='proposals'?{contract:value(p,'Situação do contrato')}:{} )}))};
+            snapshot.sections[name]={configured:true,complete:r.complete,rows:r.rows.map(p=>({id:uuid(p.id),url:url(p.id),title:value(p,title),workIds:(p.properties?.[name==='proposals'?'Trabalhos vinculados':'Trabalho integrado']?.relation||[]).map(r=>uuid(r.id)),status:value(p,state),due:due?value(p,due):null,...(name==='projects'?{next:value(p,'Próximo marco')}:{}),...(name==='proposals'?{contract:value(p,'Situação do contrato')}:{} )}))};
           }catch(e){snapshot.sections[name]={configured:true,error:e.message,rows:[]};}
         }
         const history=await query(sources.history,{property:'Cliente cadastrado',relation:{contains:c.client_id}},{maxPages:1,pageSize:30,sorts:[{property:'Data do acontecimento',direction:'descending'}]});
@@ -407,6 +409,7 @@ export function createNotionContext(db,config,transport,options={}){
         }catch(error){run('UPDATE service_events SET sync_state=?,sync_error=?,attempts=attempts+1,next_attempt=? WHERE id=?',error.uncertain||e.sync_state==='uncertain'?'uncertain':'error',error.message,Date.now()+Math.max(error.retryAfter||0,Math.min(3600000,60000*2**Math.min(e.attempts,5))),e.id);}
       }
       await processSummaries();
+      await workRecords.flush();
     })().finally(()=>{worker=null;});return worker;
   }
   async function verify(){
@@ -428,7 +431,7 @@ export function createNotionContext(db,config,transport,options={}){
     if(!descriptions[state])return;
     addEvent(conversationId,{key:'mcp:'+draftId,kind:'contexto',summary:descriptions[state],missing:'',nextStep:state==='sent'?'Conferir entrega na central.':'Conferir resultado com a equipe.',actor:'Notion · integração',source:'Sistema',qualification:'Confirmado',messageId});
   }
-  return{status,view:localView,lookup,link,refresh,resolveBeforeReply:resolve,queueLookup,processLookups,save,request,updateRequest,control,receivedFile,receivedMessage,receivedBusinessEcho,aiRecord,createClient,registerFromAI,processQueue,verify,integrationRecord,
+  return{workRecords,status,view:localView,lookup,link,refresh,resolveBeforeReply:resolve,queueLookup,processLookups,save,request,updateRequest,control,receivedFile,receivedMessage,receivedBusinessEcho,aiRecord,createClient,registerFromAI,processQueue,verify,integrationRecord,
     close:async()=>{stopped=true;await Promise.allSettled([worker,lookupWorker,...refreshing.values(),...resolving.values(),...creating.values(),serial].filter(Boolean));},
   };
 }

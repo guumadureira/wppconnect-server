@@ -1,4 +1,5 @@
 import {createHmac,timingSafeEqual,createHash} from 'node:crypto';
+import {normalizeGroupName} from './group-history.mjs';
 
 const fail=(status,message)=>{throw Object.assign(Error(message),{status});};
 const jidPattern=/^[0-9]{5,30}(?:-[0-9]{5,20})?@g\.us$/;
@@ -6,16 +7,22 @@ const uuidPattern=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const sessionPattern=/^[a-zA-Z0-9_-]{1,64}$/;
 const validText=(v,max)=>typeof v==='string'&&v.length>0&&v.length<=max&&!/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(v);
 const digest=x=>createHash('sha256').update(x).digest('hex');
-export function pilotBindings(value){
+function readPilotBindings(value){
  let rows;try{rows=JSON.parse(value||'[]');}catch{fail(400,'Lista de grupos invalida.');}
  if(!Array.isArray(rows)||rows.length<1||rows.length>20)fail(400,'Selecione de 1 a 20 grupos.');
- const map=new Map(),ids=new Set();
+ const bindings=new Map(),names=new Map(),ids=new Set(),usedNames=new Set();
  for(const row of rows){
-  if(!row||!jidPattern.test(row.jid)||!uuidPattern.test(row.groupId)||map.has(row.jid)||ids.has(row.groupId))fail(400,'Vinculos de grupos invalidos ou duplicados.');
-  map.set(row.jid,row.groupId);ids.add(row.groupId);
+  if(typeof row?.jid!=='string'||typeof row.groupId!=='string'||!jidPattern.test(row.jid)||!uuidPattern.test(row.groupId)||bindings.has(row.jid)||ids.has(row.groupId.toLowerCase()))fail(400,'Vinculos de grupos invalidos ou duplicados.');
+  bindings.set(row.jid,row.groupId);ids.add(row.groupId.toLowerCase());
+  if(Object.hasOwn(row,'name')){
+   const name=normalizeGroupName(row.name);
+   if(usedNames.has(name))fail(400,'Nomes de grupos duplicados.');
+   names.set(row.groupId,name);usedNames.add(name);
+  }
  }
- return map;
+ return {bindings,names};
 }
+export function pilotBindings(value){return readPilotBindings(value).bindings;}
 export function signPilot(raw,key,timestamp=Date.now()){
  const time=String(timestamp);
  return{'x-group-time':time,'x-group-signature':'sha256='+createHmac('sha256',key).update(time+'.').update(raw).digest('hex')};
@@ -27,7 +34,8 @@ export function createGroupPilot(db,config,history){
  if(!enabled)return{enabled:false,receive:()=>fail(404,'Piloto nao habilitado.'),status:()=>({enabled:false})};
  const key=String(config.GROUP_PILOT_KEY||''),session=config.GROUP_PILOT_SESSION;
  if(key.length<32||!sessionPattern.test(session||''))fail(400,'Configure a credencial e a sessao privadas do piloto.');
- const bindings=pilotBindings(config.GROUP_PILOT_BINDINGS_JSON);
+ const {bindings,names}=readPilotBindings(config.GROUP_PILOT_BINDINGS_JSON);
+ if(names.size)history.provision(names);
  db.exec(`CREATE TABLE IF NOT EXISTS group_pilot_state(session TEXT PRIMARY KEY,last_event INTEGER,last_heartbeat INTEGER,connected INTEGER NOT NULL DEFAULT 0,queued INTEGER NOT NULL DEFAULT 0,gaps INTEGER NOT NULL DEFAULT 0,received INTEGER NOT NULL DEFAULT 0,duplicates INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS group_pilot_receipts(id TEXT PRIMARY KEY,group_id TEXT NOT NULL,kind TEXT NOT NULL,from_me INTEGER NOT NULL,received INTEGER NOT NULL);`);
  const get=(s,...p)=>db.prepare(s).get(...p),run=(s,...p)=>db.prepare(s).run(...p);

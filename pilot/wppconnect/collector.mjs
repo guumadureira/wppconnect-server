@@ -1,53 +1,97 @@
 import {DatabaseSync} from 'node:sqlite';
+import {createHash} from 'node:crypto';
 import {mkdirSync,chmodSync,writeFileSync,rmSync} from 'node:fs';
+import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
 import {createGroupCollector} from '../../group-pilot.mjs';
 
 // Explicitly launched on the private pilot computer, never by npm start at root.
 if(process.env.GROUP_COLLECTOR_ENABLED!=='true')throw Error('Coletor desligado. Configure o piloto privado antes de iniciar.');
-const directory=resolve('private');
+const session=process.env.GROUP_PILOT_SESSION||'';
+const expectedAccount=process.env.GROUP_PILOT_EXPECTED_ACCOUNT||'';
+const discovery=process.argv.includes('--discover');
+const reuseOnly=process.env.GROUP_PILOT_REUSE_ONLY==='true';
+const groupName=process.env.GROUP_PILOT_DISCOVERY_NAME?.trim();
+if(!/^[a-zA-Z0-9_-]{1,64}$/.test(session)||!/^\d{5,30}@(c\.us|lid)$/.test(expectedAccount))throw Error('Configure a sessão e a identidade esperada do aparelho.');
+if(discovery&&!groupName)throw Error('Informe o nome exato do grupo autorizado em GROUP_PILOT_DISCOVERY_NAME.');
+const allowedAccounts=new Set([expectedAccount]);
+// A legacy Brazilian mobile number and its ninth-digit form identify the same line.
+if(/^55[1-9]\d[6-9]\d{7}@c\.us$/.test(expectedAccount))allowedAccounts.add(expectedAccount.slice(0,4)+'9'+expectedAccount.slice(4));
+const accountDirectory=createHash('sha256').update(JSON.stringify([session,expectedAccount])).digest('hex').slice(0,24);
+const directory=resolve(process.env.GROUP_PILOT_PRIVATE_DIR||'private',accountDirectory);
 mkdirSync(directory,{recursive:true,mode:0o700});chmodSync(directory,0o700);
 process.umask(0o077);
 const qrFile=resolve(directory,'pairing.png');
-const db=new DatabaseSync(resolve(directory,'outbox.sqlite'));
-const discovery=process.argv.includes('--discover');
-if(!/^[a-zA-Z0-9_-]{1,64}$/.test(process.env.GROUP_PILOT_SESSION||'')||!/^\d{5,30}@(c\.us|lid)$/.test(process.env.GROUP_PILOT_EXPECTED_ACCOUNT||''))throw Error('Configure sessao e identidade esperada do aparelho.');
+const target=discovery?null:new URL(process.env.GROUP_PILOT_TARGET);
+const localTarget=target&&['127.0.0.1','localhost','[::1]'].includes(target.hostname);
+const targetId=target&&createHash('sha256').update(target.href).digest('hex').slice(0,16);
+const outboxFile=localTarget?'outbox.sqlite':`outbox-${targetId}.sqlite`;
+const db=discovery?null:new DatabaseSync(resolve(directory,outboxFile));
 const collector=discovery?null:createGroupCollector(db,{
- session:process.env.GROUP_PILOT_SESSION,
+ session,
  bindings:process.env.GROUP_PILOT_BINDINGS_JSON,
  key:String(process.env.GROUP_PILOT_KEY||''),
- target:process.env.GROUP_PILOT_TARGET
+ target:target.href
 });
-// Load the SDK only after validation. A broken configuration must not start QR pairing.
-const {create}=await import('@wppconnect-team/wppconnect');
-let client,timer,closing=false,ticking=null;
+const executablePath=process.env.GROUP_PILOT_CHROME_PATH;
+let client,timer,closing=false,ticking=null,stage='carregamento do SDK';
 try{
+ // Load the SDK only after validation. A broken configuration must not start pairing.
+ const require=createRequire(import.meta.url);
+ const sdk='@wppconnect-team/wppconnect';
+ const {create}=require(sdk);
+ const {createLogger}=createRequire(require.resolve(sdk))('winston');
+ stage='abertura do WhatsApp Web';
  client=await create({
-  session:process.env.GROUP_PILOT_SESSION,
+  session,
   folderNameToken:resolve(directory,'tokens'),
-  puppeteerOptions:{userDataDir:resolve(directory,'browser')},
-  headless:true,logQR:false,disableWelcome:true,updatesLog:false,
-  disableGoogleAnalytics:true,debug:false,autoClose:120000,
+  puppeteerOptions:{userDataDir:resolve(directory,'browser'),pipe:true,...(executablePath?{executablePath}:{})},
+  useChrome:!executablePath,headless:true,logQR:false,disableWelcome:true,updatesLog:false,
+  disableGoogleAnalytics:true,debug:false,autoClose:reuseOnly?45000:300000,
+  deviceName:'Domum - piloto de grupos',logger:createLogger({silent:true}),
   catchQR:base64=>{
+   if(reuseOnly)return;
    const matched=/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(base64||'');
    if(!matched)throw Error('QR em formato inesperado.');
    writeFileSync(qrFile,Buffer.from(matched[1],'base64'),{mode:0o600});
    console.info('QR disponivel no arquivo privado de emparelhamento. Nao compartilhe esse arquivo.');
   }
  });
- if(await client.getWid()!==process.env.GROUP_PILOT_EXPECTED_ACCOUNT)throw Error('Aparelho diferente do autorizado.');
+ stage='verificação da conta de teste';
+ const account=await client.getWid();
+ const otherIdentity=expectedAccount.endsWith('@c.us')?'phoneNumber':'lid';
+ const linkedIdentity=allowedAccounts.has(account)?null:await client.getPnLidEntry(account);
+ if(!allowedAccounts.has(account)&&!allowedAccounts.has(linkedIdentity?.[otherIdentity]?._serialized))throw Error('Aparelho diferente do autorizado.');
  if(discovery){
-  const groups=(await client.getAllGroups(false)).map(g=>({jid:typeof g.id==='string'?g.id:g.id?._serialized,name:g.name||g.formattedTitle||''})).filter(g=>/^[0-9]{5,30}(?:-[0-9]{5,20})?@g\.us$/.test(g.jid||''));
-  writeFileSync(resolve(directory,'groups.json'),JSON.stringify(groups,null,2),{mode:0o600});
-  await client.close();db.close();rmSync(qrFile,{force:true});
-  console.info('Lista de nomes e identificadores salva no arquivo privado groups.json. Nenhum historico coletado.');
+  stage='localização do grupo selecionado';
+  const groups=await client.page.evaluate(async requestedName=>{
+   const normalize=value=>typeof value==='string'?value.normalize('NFC').replace(/[\u200e\u200f\u202a-\u202e]/g,'').replace(/\s+/g,' ').trim().toLocaleLowerCase('pt-BR'):'';
+   const options={onlyGroups:true,ignoreGroupMetadata:true};
+   const listings=await Promise.allSettled([WPP.chat.list(options),WPP.chat.list({...options,onlyArchived:true})]);
+   const groups=listings.flatMap(result=>result.status==='fulfilled'?result.value:[]);
+   const matches=new Set();
+   for(const group of groups){
+    const names=[group.name,group.formattedTitle,group.groupMetadata?.subject];
+    if(!names.some(name=>normalize(name)===normalize(requestedName)))continue;
+    const id=group.id?._serialized??group.id?.toString();
+    if(/^[0-9]{5,30}(?:-[0-9]{5,20})?@g\.us$/.test(id||''))matches.add(id);
+   }
+   return {matches:[...matches],groups:groups.length,queries:listings.filter(result=>result.status==='fulfilled').length};
+  },groupName);
+  console.info(`Busca do grupo autorizado: ${groups.queries} consultas, ${groups.groups} entradas, ${groups.matches.length} correspondências.`);
+  const [jid]=groups.matches.length===1?groups.matches:[];
+  if(!/^[0-9]{5,30}(?:-[0-9]{5,20})?@g\.us$/.test(jid||''))throw Error('O nome deve identificar um único grupo da conta.');
+  writeFileSync(resolve(directory,'groups.json'),JSON.stringify([{jid,name:groupName}]),{mode:0o600});
+  await client.close();rmSync(qrFile,{force:true});
+  console.info('Grupo autorizado identificado no arquivo privado groups.json.');
  }else{
- await client.onAnyMessage(message=>collector.accept(message));
+ stage='inscrição para receber mensagens novas';
+ await client.onAnyMessage(message=>collector.accept(message.fromMe===true&&!message.author?{...message,author:account}:message));
  await client.onStateChange(state=>collector.setConnected(state==='CONNECTED'));
  const tick=()=>{
   if(ticking||closing)return ticking;
   ticking=(async()=>{
-   try{collector.setConnected(await client.isConnected());}catch{collector.setConnected(false);}
+   try{collector.setConnected(await client.getConnectionState()==='CONNECTED');}catch{collector.setConnected(false);}
    if(collector.state().connected)rmSync(qrFile,{force:true});
    await collector.flush();
   })().finally(()=>{ticking=null;});return ticking;
@@ -64,7 +108,7 @@ try{
  }
 }catch{
  collector?.stop();clearInterval(timer);if(client)await client.close().catch(()=>{});
- db.close();rmSync(qrFile,{force:true});
- console.error('Coletor nao iniciou. Confira configuracao e sessao no computador privado. Nenhum detalhe sensivel foi impresso.');
+ db?.close();rmSync(qrFile,{force:true});
+ console.error(`Coletor interrompido na etapa de ${stage}.`);
  process.exitCode=1;
 }

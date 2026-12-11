@@ -1,6 +1,11 @@
 import {createHash,randomUUID} from 'node:crypto';
 const fail=(text,status=400)=>{throw Object.assign(Error(text),{status});};
 const hash=v=>createHash('sha256').update(v).digest('hex');
+export function normalizeGroupName(value){
+ const name=typeof value==='string'?value.trim():'';
+ if(name.length<2||name.length>120||/[\r\n\x00-\x1f\x7f]/.test(name))fail('Nome de grupo invalido.');
+ return name;
+}
 export function parseGroupExport(source,order='dmy',now=Date.now()){
  if(typeof source!=='string'||Buffer.byteLength(source)>1000000||source.includes('\0'))fail('TXT invalido ou acima de 1 MB.');
  if(!['dmy','mdy'].includes(order))fail('Formato de data invalido.');
@@ -28,10 +33,24 @@ export function createGroupHistory(db){
  const gid=(id,m)=>'group:'+hash(JSON.stringify([id,m.author,m.created,m.body]));
  const list=()=>all('SELECT g.id,g.name,COUNT(m.id) AS message_count,COUNT(DISTINCT m.author) AS observed_authors FROM whatsapp_groups g LEFT JOIN whatsapp_group_messages m ON m.group_id=g.id GROUP BY g.id ORDER BY g.created DESC');
  function create(body){
-  const name=typeof body.name==='string'?body.name.trim():'';
-  if(name.length<2||name.length>120||/[\r\n\x00-\x1f\x7f]/.test(name))fail('Nome de grupo invalido.');
+  const name=normalizeGroupName(body.name);
   if(get('SELECT id FROM whatsapp_groups WHERE name=?',name))fail('Grupo ja cadastrado.',409);
   const id=randomUUID();run('INSERT INTO whatsapp_groups VALUES(?,?,?)',id,name,Date.now());return{id,name};
+ }
+ function provision(names){
+  db.exec('BEGIN IMMEDIATE');
+  try{
+   const missing=[];
+   for(const [id,name] of names){
+    const byId=get('SELECT id,name FROM whatsapp_groups WHERE id=? COLLATE NOCASE',id);
+    const byName=get('SELECT id FROM whatsapp_groups WHERE name=?',name);
+    if((byId&&(byId.id!==id||byId.name!==name))||(byName&&byName.id!==id))fail('Vinculo configurado conflita com um grupo cadastrado.',409);
+    if(!byId)missing.push([id,name]);
+   }
+   const created=Date.now();
+   for(const [id,name] of missing)run('INSERT INTO whatsapp_groups VALUES(?,?,?)',id,name,created);
+   db.exec('COMMIT');
+  }catch(error){db.exec('ROLLBACK');throw error;}
  }
  function detail(id){
   const group=get('SELECT * FROM whatsapp_groups WHERE id=?',id);if(!group)fail('Grupo nao encontrado.',404);
@@ -70,5 +89,5 @@ export function createGroupHistory(db){
   run('INSERT INTO whatsapp_group_messages(id,group_id,author,body,created) VALUES(?,?,?,?,?)',key,id,m.author,m.body,m.created);
   return{duplicate:false};
  }
- return{list,create,detail,preview,confirm,receive};
+ return{list,create,provision,detail,preview,confirm,receive};
 }

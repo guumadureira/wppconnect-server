@@ -75,9 +75,34 @@ test('heartbeat recente nao prova historico integral e desconexao fica visivel',
  send(f.pilot,{event:'heartbeat',connected:false,at:now+1,queued:1,gaps:1});
  assert.equal(f.pilot.status(now+1).online,false);assert.equal(f.pilot.status().coverage,'gap_detected');
 });
+test('vinculo nomeado cadastra o grupo exato na inicializacao e preserva o historico ao repetir',async t=>{
+ const id='37bb8b1b-9b60-4e9e-ab77-1f8265d34c3d';
+ const config={DATABASE_PATH:':memory:',GROUP_PILOT_ENABLED:'true',GROUP_PILOT_KEY:key,GROUP_PILOT_SESSION:session,
+  GROUP_PILOT_BINDINGS_JSON:JSON.stringify([{jid,groupId:id,name:'  Grupo autorizado  '}])};
+ const app=createCentral(config,()=>assert.fail('nenhum servico externo'));
+ t.after(()=>app.close());
+ assert.deepEqual(app.groupHistory.list().map(group=>[group.id,group.name]),[[id,'Grupo autorizado']]);
+ const m=groupMessage(message(),new Map([[jid,true]]));
+ assert.equal(send(app.groupPilot,{event:'message',message:m}).duplicate,false);
+ const restarted=createGroupPilot(app.db,config,app.groupHistory);
+ assert.equal(send(restarted,{event:'message',message:m}).duplicate,true);
+ assert.equal(app.groupHistory.detail(id).messages.length,1);
+});
+test('conflitos no cadastro em lote preservam todos os grupos existentes',t=>{
+ const f=fixture();t.after(()=>f.db.close());
+ const first={jid:'120363000000000111@g.us',groupId:'e7c74f4e-c759-40ee-aa0f-80a006cca4bc',name:'Grupo novo'};
+ const second={jid:'120363000000000222@g.us',groupId:'37bb8b1b-9b60-4e9e-ab77-1f8265d34c3d',name:f.group.name};
+ const start=rows=>createGroupPilot(f.db,{...f.config,GROUP_PILOT_BINDINGS_JSON:JSON.stringify(rows)},f.history);
+ assert.throws(()=>start([first,second]),/conflita/);
+ assert.throws(()=>start([first,{...second,groupId:f.group.id,name:'Renomear'}]),/conflita/);
+ assert.throws(()=>start([first,{...second,name:' Grupo novo '}]),/duplicados/);
+ assert.throws(()=>start([first,{...second,name:null}]),/invalido/);
+ assert.deepEqual(f.history.list().map(group=>[group.id,group.name]),[[f.group.id,f.group.name]]);
+});
 test('fila persiste apos timeout e reinicio; resposta perdida nao duplica no receptor',async t=>{
- const f=fixture();t.after(()=>f.db.close());const dir=mkdtempSync(join(tmpdir(),'group-pilot-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const f=fixture();t.after(()=>f.db.close());const dir=mkdtempSync(join(tmpdir(),'group-pilot-'));
  let out=new DatabaseSync(join(dir,'outbox.sqlite')),lose=true;
+ t.after(()=>{if(out?.isOpen)out.close();rmSync(dir,{recursive:true,force:true});});
  const transport=async(url,options)=>{
   assert.equal(url,'https://pilot.example.invalid/webhooks/group-pilot');
   const result=f.pilot.receive(Buffer.from(options.body),options.headers);
@@ -87,7 +112,7 @@ test('fila persiste apos timeout e reinicio; resposta perdida nao duplica no rec
  const options={session,bindings:f.bindings,key,target:'https://pilot.example.invalid/webhooks/group-pilot'};
  let collector=createGroupCollector(out,options,transport);collector.setConnected(true);
  assert.equal(collector.accept(message()),true);await collector.flush();assert.equal(collector.state().queued,1);
- out.close();out=new DatabaseSync(join(dir,'outbox.sqlite'));t.after(()=>out.close());
+ out.close();out=new DatabaseSync(join(dir,'outbox.sqlite'));
  collector=createGroupCollector(out,options,transport);await collector.flush();assert.equal(collector.state().queued,0);
  collector.accept(message({id:'invalid',author:''}));assert.equal(collector.state().gaps,1);
  assert.equal(f.history.detail(f.group.id).messages.length,1);

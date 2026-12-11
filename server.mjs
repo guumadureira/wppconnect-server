@@ -55,6 +55,7 @@ export function createCentral(config = process.env, transport = fetch, options =
     INSERT OR IGNORE INTO settings(id) VALUES(1);
     CREATE TABLE IF NOT EXISTS alerts(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,kind TEXT NOT NULL,due INTEGER NOT NULL,delivered INTEGER NOT NULL DEFAULT 0,attempted INTEGER);
     CREATE TABLE IF NOT EXISTS incoming_receipts(sequence INTEGER PRIMARY KEY AUTOINCREMENT,message_id TEXT UNIQUE NOT NULL,conversation_id TEXT NOT NULL,received INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS business_contact_state(phone TEXT PRIMARY KEY, changed INTEGER NOT NULL, name TEXT);
     CREATE TABLE IF NOT EXISTS whatsapp_coexistence_observations(field TEXT PRIMARY KEY,deliveries INTEGER NOT NULL DEFAULT 0,last_seen INTEGER NOT NULL);
   `);
   if (!db.prepare('PRAGMA table_info(sessions)').all().some(column => column.name === 'signature_name')) db.exec('ALTER TABLE sessions ADD COLUMN signature_name TEXT');
@@ -133,7 +134,31 @@ export function createCentral(config = process.env, transport = fetch, options =
     if(['messages','smb_message_echoes','history','smb_app_state_sync'].includes(field)){
       run('INSERT INTO whatsapp_coexistence_observations(field,deliveries,last_seen) VALUES(?,1,?) ON CONFLICT(field) DO UPDATE SET deliveries=deliveries+1,last_seen=excluded.last_seen',field,now());
     }
-    // History and contact-state sync require a separate, user-approved backfill.
+    if(field==='smb_app_state_sync' && Array.isArray(value.state_sync)){
+      for(const event of value.state_sync){
+        if(event?.type!=='contact'||!['add','update','remove'].includes(event.action))continue;
+        const phone=normalizeContactPhone(event.contact?.phone_number);
+        const name=clean(event.contact?.full_name||event.contact?.first_name,120);
+        const stamp=Number(event.metadata?.timestamp||event.timestamp||0);
+        if(!phone||!Number.isSafeInteger(stamp)||stamp<0||(!name&&event.action!=='remove'))continue;
+        const prior=get('SELECT changed,name FROM business_contact_state WHERE phone=?',phone);
+        if(prior&&(prior.changed>stamp||(prior.changed===stamp&&prior.name===null&&event.action!=='remove')))continue;
+        run('INSERT OR REPLACE INTO business_contact_state(phone,changed,name) VALUES(?,?,?)',phone,stamp,event.action==='remove'?null:name);
+        if(event.action==='remove')continue;
+        const matches=matchingPhones('contacts',phone);
+        if(matches.length>1)continue;
+        const existing=matches[0],at=now();
+        if(!existing)run('INSERT INTO contacts(id,name,phone,email,notes,created,updated) VALUES(?,?,?,?,?,?,?)',randomUUID(),name,phone,'','',at,at);
+        else if(existing.name!==name&&(existing.name===prior?.name||samePhone(existing.name,phone)))run('UPDATE contacts SET name=?,updated=? WHERE id=?',name,at,existing.id);
+        const conversations=matchingPhones('conversations',phone);
+        const chat=conversations.length===1?conversations[0]:null;
+        if(chat){
+          if(chat.name===prior?.name||samePhone(chat.name,phone))run('UPDATE conversations SET name=? WHERE id=?',name,chat.id);
+          customerContext.queueLookup(chat,{lookupOnly:true});
+        }
+      }
+    }
+    // Historical messages do not enter the live attendance queue.
     // Never reinterpret their payload as a new customer message.
     if(!['messages','smb_message_echoes'].includes(field))return result;
     const incoming = field === 'smb_message_echoes' ? (Array.isArray(value.message_echoes)?value.message_echoes:[]) : (Array.isArray(value.messages)?value.messages:[]);
@@ -204,7 +229,8 @@ export function createCentral(config = process.env, transport = fetch, options =
     const reply = (status, data) => {res.writeHead(status, {'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(data));};
     const readBody = async () => {
       const chunks=[];let length=0;
-      const limit=url.pathname==='/webhooks/group-pilot'?32768:url.pathname.startsWith('/oauth/')?8192:/^\/api\/conversations\/[^/]+\/history-import\//.test(url.pathname)?2_100_000:131072;
+      const groupPreview=groupsEnabled&&/^\/api\/groups\/[a-f0-9-]+\/preview$/i.test(url.pathname);
+      const limit=url.pathname==='/mcp'?5_610_000:url.pathname==='/webhooks/group-pilot'?32768:url.pathname.startsWith('/oauth/')?8192:groupPreview||/^\/api\/conversations\/[^/]+\/history-import\//.test(url.pathname)?2_100_000:131072;
       for await (const chunk of req) {length+=chunk.length;if(length>limit) fail(413,'Mensagem muito grande.');chunks.push(chunk);}
       return Buffer.concat(chunks);
     };
@@ -254,7 +280,7 @@ export function createCentral(config = process.env, transport = fetch, options =
         webhook.lastResult=observed.recordedMessages?'recorded':observed.ignoredNumberEvents?'other_number':observed.duplicates?'duplicate':observed.invalidMessages?'invalid_message':'no_new_message';
         setImmediate(()=>media.processPending().catch(()=>{}));
         setImmediate(()=>customerContext.processQueue().catch(()=>{}));
-        setImmediate(()=>customerContext.processLookups().catch(()=>{}));
+        setImmediate(()=>customerContext.processLookups().then(()=>customerContext.processQueue()).catch(()=>{}));
         return reply(200,{ok:true});
       }
       const publicFiles = {
@@ -443,6 +469,26 @@ export function createCentral(config = process.env, transport = fetch, options =
         return reply(200,{available:state.available,checkedAt:state.checkedAt||null,
           source:state.source,diagnostic:globalContext.status()});
       }
+      if(url.pathname==='/api/reconciliation'&&req.method==='GET'){
+        const phoneCounts=new Map();
+        for(const row of all('SELECT phone FROM contacts')){const phone=normalizeContactPhone(row.phone);if(phone)phoneCounts.set(phone,(phoneCounts.get(phone)||0)+1);}
+        const rows=all(`SELECT c.id,c.name,c.phone,x.client_id,x.work_id,x.kind,x.last_error,
+          EXISTS(SELECT 1 FROM context_lookup_jobs j WHERE j.conversation_id=c.id AND j.state='error') AS lookup_error,
+          EXISTS(SELECT 1 FROM service_events e WHERE e.conversation_id=c.id AND e.sync_state IN ('error','uncertain')) AS sync_error,
+          EXISTS(SELECT 1 FROM work_records r WHERE r.conversation_id=c.id AND r.state IN ('error','uncertain')) AS record_error,
+          EXISTS(SELECT 1 FROM messages m JOIN message_media mm ON mm.message_id=m.id JOIN media a ON a.id=mm.media_id WHERE m.conversation_id=c.id AND a.kind='document' AND NOT EXISTS(SELECT 1 FROM message_works w WHERE w.message_id=m.id AND w.client_id=x.client_id)) AS document_pending,
+          (SELECT COUNT(*) FROM json_each(x.snapshot,'$.sections.works.rows')) AS works
+          FROM conversations c LEFT JOIN conversation_context x ON x.conversation_id=c.id ORDER BY c.updated DESC`);
+        return reply(200,rows.map(r=>({id:r.id,name:r.name,reasons:[
+          !r.client_id&&r.kind!=='comercial'?'Vincular cliente':null,
+          phoneCounts.get(normalizeContactPhone(r.phone))>1?'Telefone em mais de um cadastro':null,
+          r.lookup_error?'Revisar correspondência do contato':null,
+          !r.work_id&&r.works>0?'Escolher obra da conversa':null,
+          r.document_pending?'Documento sem obra':null,
+          r.sync_error||r.last_error?'Conferir sincronização do Notion':null,
+          r.record_error?'Conferir documento ou tarefa no Notion':null
+        ].filter(Boolean)})).filter(r=>r.reasons.length));
+      }
       if(url.pathname==='/api/notion/status'&&req.method==='GET')return reply(200,customerContext.status());
       if(url.pathname==='/api/notion/verify'&&req.method==='POST'){
         if(user.role!=='admin')fail(403,'Somente administradores podem verificar a integração.');
@@ -453,12 +499,17 @@ export function createCentral(config = process.env, transport = fetch, options =
         if(!customerContext.status().enabled)fail(503,'Configure a integração própria da central com o Notion antes de sincronizar.');
         await customerContext.processQueue(true);return reply(200,customerContext.status());
       }
-      const contextMatch=url.pathname.match(/^\/api\/conversations\/([^/]+)\/context(?:\/(lookup|link|refresh|client|requests|control)(?:\/([^/]+))?)?$/);
+      const contextMatch=url.pathname.match(/^\/api\/conversations\/([^/]+)\/context(?:\/(lookup|link|refresh|client|requests|control|message-work|work-record)(?:\/([^/]+))?)?$/);
       if(contextMatch){
         const c=get('SELECT * FROM conversations WHERE id=?',contextMatch[1]);if(!c)fail(404,'Conversa não encontrada.');
         const action=contextMatch[2],requestId=contextMatch[3];let result;
         if(!action&&req.method==='GET')return reply(200,{...customerContext.view(c.id),ai:ai.result(c.id)});
         if(!action&&req.method==='PATCH')result=await customerContext.save(c,body,user);
+        else if(['message-work','work-record'].includes(action)&&req.method==='POST'){
+          if(action==='message-work')await customerContext.workRecords.assign(c,body,user);
+          else await customerContext.workRecords.register(c,body,user);
+          result=customerContext.view(c.id);
+        }
         else if(action==='lookup'&&req.method==='POST')return reply(200,await customerContext.lookup(c,body.query||''));
         else if(action==='link'&&req.method==='POST')result=await customerContext.link(c,body,user);
         else if(action==='refresh'&&req.method==='POST')return reply(200,await customerContext.refresh(c));
@@ -532,14 +583,14 @@ export function createCentral(config = process.env, transport = fetch, options =
         const businessAppEchoes=get("SELECT COUNT(*) AS recorded,MAX(created) AS lastMessageAt FROM messages WHERE direction='out' AND agent_name='Aplicativo Business (atendente não identificado)'");
         const businessAppNotionEvents=all("SELECT sync_state,COUNT(*) AS count FROM service_events WHERE event_key LIKE 'business-app:%' GROUP BY sync_state ORDER BY sync_state");
         const coexistenceObservations=all('SELECT field,deliveries,last_seen AS lastSeenAt FROM whatsapp_coexistence_observations ORDER BY field');
-        return reply(200,{mode:live?'live':'demo',credentialsConfigured:!!ready,connectionVerified:false,missing:required.filter(name=>!config[name]),webhookPath:'/webhooks/whatsapp',publicHttps:origin.startsWith('https://'),webhook,businessAppEchoes,businessAppNotionEvents,coexistenceObservations,historyBackfillImplemented:false,contactSyncImplemented:false,lastSendFailure});
+        return reply(200,{mode:live?'live':'demo',credentialsConfigured:!!ready,connectionVerified:false,missing:required.filter(name=>!config[name]),webhookPath:'/webhooks/whatsapp',publicHttps:origin.startsWith('https://'),webhook,businessAppEchoes,businessAppNotionEvents,coexistenceObservations,historyBackfillImplemented:false,contactSyncImplemented:true,lastSendFailure});
       }
       if (url.pathname==='/api/logout' && req.method==='POST') {
         if(token)run('DELETE FROM sessions WHERE token=?',hash(token));
         res.setHeader('set-cookie','central_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');return reply(200,{ok:true});
       }
       if (url.pathname==='/api/state' && req.method==='GET') {
-        tick();return reply(200,{incomingCursor:get('SELECT COALESCE(MAX(sequence),0) AS n FROM incoming_receipts').n,user,mode:live?'live':'demo',connected:!!ready,externalAlerts:!!config.ALERT_WEBHOOK_URL,agents:all('SELECT id,name,email,role,active FROM agents'),contacts:all('SELECT * FROM contacts ORDER BY name COLLATE NOCASE'),conversations:all('SELECT * FROM conversations ORDER BY updated DESC').map(c=>{const matches=matchingPhones('contacts',c.phone);return {...c,contact_id:matches.length===1?matches[0].id:null};}),messages:[...media.messages(all('SELECT * FROM messages ORDER BY created')),...manualHistory.messages()].sort((a,b)=>a.created-b.created),suppliers:suppliers.status(),mediaStorage:media.stats(),contexts:all('SELECT conversation_id,client_name,kind,mode,version FROM conversation_context'),notion:customerContext.status(),ai:ai.status(),internalTools:user.role==='admin'?{directionDecisions:directionDecisions.canReview(user),templates:templateResumption.status(),globalContext:globalContext.status()}:null,settings:get('SELECT minutes FROM settings WHERE id=1')});
+        tick();return reply(200,{incomingCursor:get('SELECT COALESCE(MAX(sequence),0) AS n FROM incoming_receipts').n,user,mode:live?'live':'demo',connected:!!ready,externalAlerts:!!config.ALERT_WEBHOOK_URL,agents:all('SELECT id,name,email,role,active FROM agents'),contacts:all('SELECT * FROM contacts ORDER BY name COLLATE NOCASE'),conversations:all('SELECT * FROM conversations ORDER BY updated DESC').map(c=>{const matches=matchingPhones('contacts',c.phone);return {...c,contact_id:matches.length===1?matches[0].id:null};}),messages:[...media.messages(all('SELECT * FROM messages ORDER BY created')),...manualHistory.messages()].sort((a,b)=>a.created-b.created),suppliers:suppliers.status(),mediaStorage:media.stats(),contexts:all('SELECT conversation_id,client_name,kind,mode,version FROM conversation_context'),notion:customerContext.status(),ai:ai.status(),internalTools:user.role==='admin'?{groupsEnabled,directionDecisions:directionDecisions.canReview(user),templates:templateResumption.status(),globalContext:globalContext.status()}:null,settings:get('SELECT minutes FROM settings WHERE id=1')});
       }
       if (url.pathname === '/api/contacts' && req.method === 'GET') return reply(200,{contacts:all('SELECT * FROM contacts ORDER BY name COLLATE NOCASE')});
       const contactMatch=url.pathname.match(/^\/api\/contacts\/([^/]+)$/);
