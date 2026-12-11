@@ -32,6 +32,17 @@ export function createGroupHistory(db){
  db.exec("CREATE TABLE IF NOT EXISTS whatsapp_groups(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,created INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS whatsapp_group_messages(id TEXT PRIMARY KEY,group_id TEXT NOT NULL REFERENCES whatsapp_groups(id),author TEXT NOT NULL,body TEXT NOT NULL,created INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS idx_group_time ON whatsapp_group_messages(group_id,created);CREATE TABLE IF NOT EXISTS whatsapp_group_previews(id TEXT PRIMARY KEY,group_id TEXT NOT NULL,actor_id TEXT NOT NULL,digest TEXT NOT NULL,payload TEXT NOT NULL,expires INTEGER NOT NULL,confirmed INTEGER NOT NULL DEFAULT 0);");
  const gid=(id,m)=>'group:'+hash(JSON.stringify([id,m.author,m.created,m.body]));
  const list=()=>all('SELECT g.id,g.name,COUNT(m.id) AS message_count,COUNT(DISTINCT m.author) AS observed_authors FROM whatsapp_groups g LEFT JOIN whatsapp_group_messages m ON m.group_id=g.id GROUP BY g.id ORDER BY g.created DESC');
+ const inbox=()=>all(`
+   SELECT g.id, g.name,
+     (SELECT COUNT(*) FROM whatsapp_group_messages WHERE group_id=g.id) AS message_count,
+     latest.created AS latest_at, substr(latest.body,1,360) AS latest_body
+   FROM whatsapp_groups g
+   LEFT JOIN whatsapp_group_messages latest ON latest.rowid=(
+     SELECT rowid FROM whatsapp_group_messages
+     WHERE group_id=g.id ORDER BY created DESC, rowid DESC LIMIT 1
+   )
+   ORDER BY latest.created DESC, g.created DESC, g.name COLLATE NOCASE, g.id
+ `);
  function create(body){
   const name=normalizeGroupName(body.name);
   if(get('SELECT id FROM whatsapp_groups WHERE name=?',name))fail('Grupo ja cadastrado.',409);
@@ -89,5 +100,5 @@ export function createGroupHistory(db){
   run('INSERT INTO whatsapp_group_messages(id,group_id,author,body,created) VALUES(?,?,?,?,?)',key,id,m.author,m.body,m.created);
   return{duplicate:false};
  }
- return{list,create,provision,detail,preview,confirm,receive};
+ return{list,inbox,create,provision,detail,preview,confirm,receive};
 }

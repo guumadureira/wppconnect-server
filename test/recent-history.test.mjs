@@ -100,3 +100,49 @@ test('abrir um contato fora do atalho seleciona a conversa pedida, sem trocar pe
   assert.equal(vm.runInContext('active',context),'c3');assert.equal(vm.runInContext('inboxFocus',context),'all');
   assert.match(root.innerHTML,/data-conversation-id="c3"/);
 });
+
+test('grupos administrativos aparecem entre as conversas, com busca e filtro próprios',()=>{
+  const {context,root}=setup();
+  vm.runInContext(`
+    localMode=false;state.internalTools={groupsEnabled:true};
+    state.groups=[{id:'g1',name:'Obra Interna',message_count:1,latest_at:Date.now()-20*60000,latest_body:'Resumo registrado'},
+      {id:'g2',name:'Grupo sem mensagens',message_count:0,latest_at:null,latest_body:null}];
+    api=async()=>({messages:[]});render();
+  `,context);
+  const ids=Array.from(root.innerHTML.matchAll(/data-(?:group-)?chat="([cg]\d)"/g),match=>match[1]);
+  assert.deepEqual(ids,['c2','g1','c1','c3','g2']);
+  assert.match(root.innerHTML,/data-filter="groups"/);
+  vm.runInContext("filter='groups';query='INTERNA';render();",context);
+  assert.match(root.innerHTML,/data-group-chat="g1"/);
+  assert.doesNotMatch(root.innerHTML,/data-chat="c\d"|data-group-chat="g2"/);
+  vm.runInContext("filter='closed';state.conversations[1].status='closed';query='';render();",context);
+  assert.match(root.innerHTML,/data-chat="c2"/);
+  assert.doesNotMatch(root.innerHTML,/data-group-chat/);
+  vm.runInContext("state.user.role='agent';filter='all';render();",context);
+  assert.doesNotMatch(root.innerHTML,/data-group-chat|data-filter="groups"/);
+});
+
+test('histórico do grupo é somente leitura e descarta uma seleção antiga durante o carregamento',async()=>{
+  const {context,root}=setup();
+  vm.runInContext(`
+    localMode=false;state.internalTools={groupsEnabled:true};
+    state.groups=[{id:'g1',name:'Obra Interna',message_count:1,latest_at:Date.now(),latest_body:'Resumo registrado'}];
+    let completeGroup;
+    api=()=>new Promise(resolve=>{completeGroup=resolve;});
+    chooseGroup('g1');
+  `,context);
+  assert.doesNotMatch(root.innerHTML,/id="reply-form"|id="take-conversation"/);
+  assert.match(root.innerHTML,/Carregando mensagens/);
+  vm.runInContext(`
+    chooseConversation('c2');
+    completeGroup({messages:[{id:'m-grupo',author:'<Grupo>',body:'Mensagem <b>fictícia</b>',created:Date.now(),source:'linked_device'}]});
+  `,context);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(root.innerHTML,/data-conversation-id="c2"/);
+  assert.match(root.innerHTML,/id="reply-form"/);
+  assert.doesNotMatch(root.innerHTML,/Mensagem &lt;b&gt;fictícia/);
+  vm.runInContext("chooseGroup('g1');",context);
+  assert.match(root.innerHTML,/data-conversation-id="group:g1"/);
+  assert.match(root.innerHTML,/Mensagem &lt;b&gt;fictícia&lt;\/b&gt;.*Dispositivo vinculado/s);
+  assert.doesNotMatch(root.innerHTML,/id="reply-form"|id="take-conversation"/);
+});

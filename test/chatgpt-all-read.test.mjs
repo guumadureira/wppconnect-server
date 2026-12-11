@@ -65,8 +65,16 @@ test('leitura completa pagina conversas e agenda, busca e consulta contato sem c
 
 test('administrador lê histórico de qualquer conversa enquanto o canal legado mantém a lista própria',async t=>{
   const f=await fixture(t),id=f.ids[0].id;
+  const client=randomUUID(),checkedAt=Date.parse('2026-10-30T14:38:00.000Z');
+  f.app.db.prepare('INSERT INTO conversation_context(conversation_id,client_id,checked_at,snapshot,updated) VALUES(?,?,?,?,?)').run(id,client,checkedAt,JSON.stringify({restrictedHandle:'Conteúdo interno indevido'}),Date.now());
   const state=(await f.tool('consultar_conversa',{conversaId:id})).structuredContent;
   assert.equal(state.situacao,'closed');assert.equal(state.mensagens.length,30);
+  assert.equal(state.clienteNotionId,client);
+  assert.equal(state.clienteNotionUrl,'https://app.notion.com/p/'+client.replaceAll('-',''));
+  assert.equal(state.contextoNotionConferidoEm,'2026-10-30T14:38:00.000Z');
+  assert.doesNotMatch(JSON.stringify(state),/Conteúdo interno indevido/);
+  const unlinked=(await f.tool('consultar_conversa',{conversaId:f.ids[1].id})).structuredContent;
+  assert.equal(unlinked.clienteNotionUrl,null);assert.equal(unlinked.contextoNotionConferidoEm,null);
   const first=(await f.tool('consultar_historico',{conversaId:id})).structuredContent;
   const second=(await f.tool('consultar_historico',{telefone:f.ids[0].phone,antesDe:first.proximaPagina})).structuredContent;
   const third=(await f.tool('consultar_historico',{conversaId:id,antesDe:second.proximaPagina})).structuredContent;

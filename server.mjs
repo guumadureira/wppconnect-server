@@ -494,6 +494,11 @@ export function createCentral(config = process.env, transport = fetch, options =
         if(user.role!=='admin')fail(403,'Somente administradores podem verificar a integração.');
         return reply(200,await customerContext.verify());
       }
+      if(url.pathname==='/api/notion/reconcile-history'&&req.method==='POST'){
+        if(user.role!=='admin')fail(403,'Somente administradores podem conferir registros de histórico.');
+        if(!customerContext.status().enabled)fail(503,'Configure o acesso da Central ao Notion antes de consultar o histórico.');
+        return reply(200,await customerContext.reconcileUncertain());
+      }
       if(url.pathname==='/api/notion/sync'&&req.method==='POST'){
         if(user.role!=='admin')fail(403,'Somente administradores podem sincronizar a fila.');
         if(!customerContext.status().enabled)fail(503,'Configure a integração própria da central com o Notion antes de sincronizar.');
@@ -590,7 +595,9 @@ export function createCentral(config = process.env, transport = fetch, options =
         res.setHeader('set-cookie','central_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');return reply(200,{ok:true});
       }
       if (url.pathname==='/api/state' && req.method==='GET') {
-        tick();return reply(200,{incomingCursor:get('SELECT COALESCE(MAX(sequence),0) AS n FROM incoming_receipts').n,user,mode:live?'live':'demo',connected:!!ready,externalAlerts:!!config.ALERT_WEBHOOK_URL,agents:all('SELECT id,name,email,role,active FROM agents'),contacts:all('SELECT * FROM contacts ORDER BY name COLLATE NOCASE'),conversations:all('SELECT * FROM conversations ORDER BY updated DESC').map(c=>{const matches=matchingPhones('contacts',c.phone);return {...c,contact_id:matches.length===1?matches[0].id:null};}),messages:[...media.messages(all('SELECT * FROM messages ORDER BY created')),...manualHistory.messages()].sort((a,b)=>a.created-b.created),suppliers:suppliers.status(),mediaStorage:media.stats(),contexts:all('SELECT conversation_id,client_name,kind,mode,version FROM conversation_context'),notion:customerContext.status(),ai:ai.status(),internalTools:user.role==='admin'?{groupsEnabled,directionDecisions:directionDecisions.canReview(user),templates:templateResumption.status(),globalContext:globalContext.status()}:null,settings:get('SELECT minutes FROM settings WHERE id=1')});
+        tick();
+        const groups=user.role==='admin'&&groupHistory?groupHistory.inbox():[];
+        return reply(200,{incomingCursor:get('SELECT COALESCE(MAX(sequence),0) AS n FROM incoming_receipts').n,user,mode:live?'live':'demo',connected:!!ready,externalAlerts:!!config.ALERT_WEBHOOK_URL,agents:all('SELECT id,name,email,role,active FROM agents'),contacts:all('SELECT * FROM contacts ORDER BY name COLLATE NOCASE'),conversations:all('SELECT * FROM conversations ORDER BY updated DESC').map(c=>{const matches=matchingPhones('contacts',c.phone);return {...c,contact_id:matches.length===1?matches[0].id:null};}),groups,messages:[...media.messages(all('SELECT * FROM messages ORDER BY created')),...manualHistory.messages()].sort((a,b)=>a.created-b.created),suppliers:suppliers.status(),mediaStorage:media.stats(),contexts:all('SELECT conversation_id,client_name,kind,mode,version FROM conversation_context'),notion:customerContext.status(),ai:ai.status(),internalTools:user.role==='admin'?{groupsEnabled,integrations:{chatgptOAuth:chatgptAuth.enabled,notionMcp:centralMCP.status().enabled,notionAgent:operatorChat.status().enabled,groups:groupPilot.status()},directionDecisions:directionDecisions.canReview(user),templates:templateResumption.status(),globalContext:globalContext.status()}:null,settings:get('SELECT minutes FROM settings WHERE id=1')});
       }
       if (url.pathname === '/api/contacts' && req.method === 'GET') return reply(200,{contacts:all('SELECT * FROM contacts ORDER BY name COLLATE NOCASE')});
       const contactMatch=url.pathname.match(/^\/api\/contacts\/([^/]+)$/);

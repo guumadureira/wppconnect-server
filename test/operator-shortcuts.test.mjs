@@ -19,3 +19,42 @@ test('revisão preserva rascunho existente e rejeita mudança de atendente ou co
   x.replyDrafts.clear();x.signature='Pessoa B';await assert.rejects(x.review.callback(new Map([['text','Outro texto']])),/atendente mudou/);
   x.signature='Pessoa A';x.state.conversations[0].status='closed';await assert.rejects(x.review.callback(new Map([['text','Outro texto']])),/não está aberta/);assert.equal(x.replyDrafts.size,0);
 });
+
+test('atalho da conversa abre o assistente e o cadastro do mesmo cliente sem enviar comando',async()=>{
+  const x=fixture(),calls=[];
+  Object.assign(x,{localMode:false,active:'client-b',view:'inbox',render(){}});
+  x.api=async(path,method='GET')=>{
+    calls.push([path,method]);
+    switch(path){
+      case '/api/operator-chat':return{chats:[{id:'task-a',conversationId:'client-a',provider:'notion'},{id:'task-b',conversationId:'client-b',provider:'notion'}]};
+      case '/api/operator-chat/task-b':return{id:'task-b',conversationId:'client-b',provider:'notion'};
+      case '/api/operator-context/client-b':return{conversation:{id:'client-b'},client:{name:'Cliente B'}};
+      default:throw Error('Caminho inesperado');
+    }
+  };
+  await x.openAssistantForConversation('client-b','notion');
+  assert.deepEqual(calls,[['/api/operator-chat','GET'],['/api/operator-chat/task-b','GET'],['/api/operator-context/client-b','GET']]);
+  assert.equal(x.view,'assistant');
+  assert.equal(vm.runInContext('operatorContext.conversation.id',x),'client-b');
+  assert.equal(vm.runInContext('operatorThread.id',x),'task-b');
+  await assert.rejects(x.openAssistantForConversation('group-id','central'),/conversa individual/);
+});
+
+test('referência do ChatGPT contém só o ID exato e exige perfil administrativo',async()=>{
+  const x=fixture();
+  Object.assign(x,{localMode:false,navigator:{clipboard:{writeText:async value=>{x.copied=value;}}}});
+  assert.equal(x.conversationIntegrationActions({id:'group-id'}),'');
+  assert.doesNotMatch(x.conversationIntegrationActions(x.state.conversations[0]),/ChatGPT/);
+  assert.throws(()=>x.prepareConversationForChatGPT('client-a'),/administrativo/);
+  x.state.user.role='admin';
+  assert.doesNotMatch(x.conversationIntegrationActions(x.state.conversations[0]),/ChatGPT/);
+  x.state.internalTools={integrations:{chatgptOAuth:true}};
+  x.prepareConversationForChatGPT('client-b');
+  assert.match(x.review.body,/href="https:\/\/chatgpt\.com\/"/);
+  assert.equal(x.copied,undefined);
+  await x.review.callback();
+  assert.match(x.copied,/client-b/);
+  assert.doesNotMatch(x.copied,/client-a|Cliente B|5544000000002/);
+  x.state.user.role='agent';
+  await assert.rejects(x.review.callback(),/Confirme seu acesso/);
+});

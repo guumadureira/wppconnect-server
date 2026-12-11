@@ -107,3 +107,137 @@ body{font-size:15px}
 .operator-head{gap:8px;flex-wrap:wrap;padding:8px 12px}
 .operator-head h2{font-size:15px;margin:0}
 @media(max-width:680px){.message{max-width:92%}.context-toolbar{flex-wrap:wrap}.operator-composer textarea{font-size:16px}}
+
+/* A compact navigation rail leaves room for the conversation list and the active thread. */
+.main[data-view="inbox"] {
+  --inbox-paper: #fffefa;
+  --inbox-line: #e9e2dc;
+  --inbox-muted: #6e635c;
+  --inbox-ink: #28221f;
+  background: var(--inbox-paper);
+  color: var(--inbox-ink);
+  padding: 0;
+}
+.main[data-view="inbox"] .topbar {
+  align-items: center;
+  background: #fffefa;
+  margin: 0;
+  min-height: 60px;
+  padding: 9px 22px;
+}
+.main[data-view="inbox"] .workspace-path { flex: 1; }
+.main[data-view="inbox"] .workspace-path .eyebrow,
+.main[data-view="inbox"] .workspace-path .path-separator { display: none; }
+.main[data-view="inbox"] .workspace-section { font-size: 13px; color: var(--inbox-ink); }
+.main[data-view="inbox"] #toggle-sidebar { margin-right: 12px; }
+.main[data-view="inbox"] .intro:not(:has(button)) { display: none; }
+.main[data-view="inbox"] .intro { margin: 0; padding: 8px 22px; min-height: 0; justify-content: flex-end; }
+.main[data-view="inbox"] .intro > div { display: none; }
+.main[data-view="inbox"] > .notice { margin: 0; border-radius: 0; }
+.main[data-view="inbox"] #view-content { padding: 0; }
+.main[data-view="inbox"] .inbox {
+  grid-template-columns: clamp(290px, 30vw, 380px) minmax(0, 1fr);
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--inbox-paper);
+}
+.main[data-view="inbox"] .listpanel { background: var(--inbox-paper); border-right: 1px solid var(--inbox-line); }
+.main[data-view="inbox"] .list-head { padding: 20px 16px 10px; }
+.main[data-view="inbox"] .list-title { align-items: center; margin-bottom: 14px; }
+.main[data-view="inbox"] .list-title h2 { font-size: 23px; color: var(--inbox-ink); line-height: 1.25; }
+.main[data-view="inbox"] .search { font-size: 13px; color: var(--inbox-ink); min-height: 42px; }
+.main[data-view="inbox"] .history-period,
+.main[data-view="inbox"] .history-period select { font-size: 11px; }
+.main[data-view="inbox"] .list-head > p { color: var(--inbox-muted); }
+.main[data-view="inbox"] .filters { padding: 2px 16px 12px; gap: 6px; }
+.main[data-view="inbox"] .filter { min-height: 32px; font-size: 11px; padding: 6px 10px; border-radius: 20px; background: #f6f1ec; color: #5d5048; }
+.main[data-view="inbox"] .filter.active { background: #f5e2d7; border-color: #ecd4c5; color: #733d25; }
+.main[data-view="inbox"] .conversation { min-height: 76px; padding: 11px 15px; gap: 12px; }
+.main[data-view="inbox"] .conversation .avatar { width: 42px; height: 42px; flex: 0 0 42px; font-size: 13px; }
+.main[data-view="inbox"] .conversation.active { background: #f6e9df; border-left-color: #ad5e38; }
+.main[data-view="inbox"] .conversation.active:hover { background: #f3e2d5; }
+.main[data-view="inbox"] .conv-top strong { font-size: 13px; color: var(--inbox-ink); }
+.main[data-view="inbox"] .conv-top time,
+.main[data-view="inbox"] .snippet,
+.main[data-view="inbox"] .owner-name { color: var(--inbox-muted); }
+.main[data-view="inbox"] .conv-top time { font-size: 10px; }
+.main[data-view="inbox"] .snippet { font-size: 12px; margin: 3px 0 5px; }
+.main[data-view="inbox"] .owner-name { font-size: 10px; }
+.main[data-view="inbox"] .chat { background: #f6f0ea; }
+.main[data-view="inbox"] .chat-head { min-height: 64px; padding: 11px 20px; background: var(--inbox-paper); }
+.main[data-view="inbox"] .chat-head .contact strong { font-size: 16px; }
+.main[data-view="inbox"] .chat-head .contact span { font-size: 12px; color: var(--inbox-muted); }
+.main[data-view="inbox"] .chat-tools,
+.main[data-view="inbox"] .context-toolbar { background: #fcf9f5; color: var(--inbox-muted); }
+.main[data-view="inbox"] .messages {
+  padding: 24px clamp(16px, 4vw, 56px);
+  gap: 8px;
+  background: #f5eee8;
+  background-image: radial-gradient(#8a674d23 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+.main[data-view="inbox"] .message {
+  padding: 9px 13px;
+  border: 1px solid #e5dcd4;
+  border-radius: 3px 13px 13px 13px;
+  background: #fffefa;
+  color: #352c26;
+  font-size: 15px;
+  line-height: 1.55;
+}
+.main[data-view="inbox"] .message.out { background: #f5dfcf; border-color: #e9cdb8; border-radius: 13px 3px 13px 13px; }
+.main[data-view="inbox"] .message.failed,
+.main[data-view="inbox"] .message.unknown { border-color: #bf6b55; background: #fff0e8; }
+.main[data-view="inbox"] .message.imported { border-style: dashed; }
+.main[data-view="inbox"] .group-message { white-space: normal; }
+.main[data-view="inbox"] .message time { font-size: 10px; color: #715d50; }
+.main[data-view="inbox"] .composer { background: var(--inbox-paper); padding: 10px 18px 12px; }
+.main[data-view="inbox"] .compose-row textarea { padding: 10px 13px; line-height: 1.5; font-size: 15px; }
+.main[data-view="inbox"] .composer footer,
+.main[data-view="inbox"] .signature { color: var(--inbox-muted); }
+
+.connected-services-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; }
+.connected-services-grid > section { padding: 16px; border: 1px solid #e8ddd4; border-radius: 12px; background: #fcf9f5; }
+.connected-services-grid h3 { font-size: 14px; margin: 0 0 8px; }
+.connected-services-grid p { font-size: 12px; margin: 8px 0 0; line-height: 1.55; }
+.connected-service-status { display: flex; align-items: baseline; gap: 7px; color: #745126; font-size: 12px; font-weight: 750; }
+.connected-service-status.ready { color: #315c43; }
+.connected-service-status > span { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 100%; background: currentColor; }
+.conversation-integration-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 18px; border-bottom: 1px solid var(--inbox-line); background: #fcf9f5; }
+.conversation-integration-actions > button { padding: 5px 9px; border-radius: 8px; background: #fffefa; color: #60432f; font-size: 11px; }
+@media (max-width: 650px) { .conversation-integration-actions { padding: 5px 8px; } }
+
+@media (min-width: 901px) {
+  .app:has(.main[data-view="inbox"]):not(.sidebar-collapsed) { grid-template-columns: 94px minmax(0, 1fr); }
+  .app:has(.main[data-view="inbox"]):not(.sidebar-collapsed) .sidebar { padding: 16px 8px; gap: 16px; }
+  .app:has(.main[data-view="inbox"]) .sidebar .brand { padding: 0; justify-content: center; }
+  .app:has(.main[data-view="inbox"]) .sidebar .brand-full,
+  .app:has(.main[data-view="inbox"]) .activity-heading,
+  .app:has(.main[data-view="inbox"]) .activity-label,
+  .app:has(.main[data-view="inbox"]) .aside-foot { display: none; }
+  .app:has(.main[data-view="inbox"]) .sidebar .brand-compact { display: block; width: 38px; }
+  .app:has(.main[data-view="inbox"]) .nav { flex-direction: column; justify-content: center; gap: 4px; padding: 8px 4px; min-height: 51px; }
+  .app:has(.main[data-view="inbox"]) .navtext { text-align: center; font-size: 9px; line-height: 1.2; }
+  .app:has(.main[data-view="inbox"]) .activity-summary { gap: 3px; padding-top: 8px; }
+  .app:has(.main[data-view="inbox"]) .activity-metric { justify-content: center; padding: 5px 2px; gap: 5px; }
+}
+@media (min-width: 651px) and (max-width: 900px) {
+  .main[data-view="inbox"] .inbox { grid-template-columns: 255px minmax(0, 1fr); }
+  .main[data-view="inbox"] .chat-head { padding: 10px 13px; }
+}
+@media (max-width: 650px) {
+  .main[data-view="inbox"] .topbar { min-height: 46px; padding: 6px 10px; }
+  .app.chat-open .main[data-view="inbox"] .topbar,
+  .app.chat-open:has(.main[data-view="inbox"]) .sidebar { display: none; }
+  .main[data-view="inbox"] .listpanel { border-right: 0; }
+  .main[data-view="inbox"] .chat-head { padding: 8px 10px; min-height: 62px; }
+  .main[data-view="inbox"] .chat-head .contact strong { font-size: 14px; }
+  .main[data-view="inbox"] .chat-head .contact span { font-size: 11px; }
+  .main[data-view="inbox"] .chat-head .mobile-back { min-width: 34px; min-height: 36px; font-size: 17px; }
+  .main[data-view="inbox"] .chat-head > a { font-size: 10px; color: #754931; }
+  .main[data-view="inbox"] .messages { padding: 15px 11px; }
+  .main[data-view="inbox"] .message { font-size: 14px; }
+  .main[data-view="inbox"] .composer { padding: 8px 10px 10px; }
+  .main[data-view="inbox"] .compose-row textarea { font-size: 16px; }
+}

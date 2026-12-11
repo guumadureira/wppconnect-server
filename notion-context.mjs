@@ -391,22 +391,59 @@ export function createNotionContext(db,config,transport,options={}){
     const origin=config.PUBLIC_ORIGIN||(config.RENDER_EXTERNAL_URL||'');if(/^https:\/\//.test(origin)){const link=new URL(origin);link.pathname='/';link.search='';link.hash='';link.searchParams.set('conversation',e.conversation_id);properties['Referência da conversa']={url:link.href};}
     return properties;
   }
-  let worker=null;
+  async function findEventPage(event){
+    const found=await query(sources.history,{property:'ID do evento',rich_text:{equals:event.id}},{maxPages:1,pageSize:2});
+    if(found.rows.length>1||!found.complete)fail(409,'Mais de um registro encontrado para o evento; exige conferência.');
+    if(!found.rows.length)return null;
+    const page=found.rows[0],properties=page.properties,relation=properties?.['Cliente cadastrado'];
+    checkParent(page,sources.history);
+    if(plain(properties?.['ID do evento'])!==event.id||plain(properties?.['ID da conversa'])!==event.conversation_id||
+        relation?.has_more||relation?.relation?.length!==1||uuid(relation.relation[0]?.id)!==uuid(event.client_id)){
+      fail(409,'O registro encontrado não confirma o mesmo evento, conversa e cliente.');
+    }
+    return uuid(page.id);
+  }
+  function markReconciled(event,pageId){
+    return run("UPDATE service_events SET notion_page_id=?,sync_state='synced',sync_error=NULL,next_attempt=0 WHERE id=? AND client_id=? AND sync_state=?",pageId,event.id,event.client_id,event.sync_state).changes===1;
+  }
+  let worker=null,uncertainWorker=null;
+  function reconcileUncertain(){
+    ensureEnabled();
+    if(uncertainWorker)return uncertainWorker;
+    uncertainWorker=(async()=>{
+      const result={checked:0,reconciled:0,notFound:0,conflicts:0,unavailable:0,remaining:0};
+      const events=all("SELECT id,conversation_id,client_id,sync_state FROM service_events WHERE client_id IS NOT NULL AND sync_state='uncertain' ORDER BY created LIMIT 10");
+      for(const event of events){
+        if(stopped)break;
+        result.checked++;
+        try{
+          const pageId=await findEventPage(event);
+          if(!pageId)result.notFound++;
+          else if(markReconciled(event,pageId))result.reconciled++;
+        }catch(error){
+          if(error.status===409||error.status===400)result.conflicts++;
+          else result.unavailable++;
+        }
+      }
+      result.remaining=get("SELECT COUNT(*) AS n FROM service_events WHERE sync_state='uncertain'").n;
+      return result;
+    })().finally(()=>{uncertainWorker=null;});
+    return uncertainWorker;
+  }
   function processQueue(force=false){
     if(worker||stopped||!enabled())return worker||Promise.resolve();
     worker=(async()=>{
       const events=all("SELECT * FROM service_events WHERE client_id IS NOT NULL AND sync_state IN ('pending','error','uncertain') AND next_attempt<=? ORDER BY created LIMIT 10",force?Number.MAX_SAFE_INTEGER:Date.now());
       for(const e of events){if(stopped)break;
         try{
-          const found=await query(sources.history,{property:'ID do evento',rich_text:{equals:e.id}},{maxPages:1,pageSize:2});
-          if(found.rows.length>1||!found.complete)fail(409,'Mais de um registro encontrado para o evento; exige conferência.');
-          if(found.rows.length===1){run("UPDATE service_events SET notion_page_id=?,sync_state='synced',sync_error=NULL WHERE id=?",uuid(found.rows[0].id),e.id);continue;}
-          if(e.sync_state==='uncertain'){run("UPDATE service_events SET sync_error='Criação anterior sem confirmação. Verifique o Notion antes de autorizar outra criação.',next_attempt=? WHERE id=?",Date.now()+300000,e.id);continue;}
+          const pageId=await findEventPage(e);
+          if(pageId){markReconciled(e,pageId);continue;}
+          if(e.sync_state==='uncertain'){run("UPDATE service_events SET sync_error='Criação anterior sem confirmação. Verifique o Notion antes de autorizar outra criação.',next_attempt=? WHERE id=? AND sync_state='uncertain'",Date.now()+300000,e.id);continue;}
           run("UPDATE service_events SET sync_state='sending' WHERE id=?",e.id);
           const children=eventChildren(e);
           const result=await api('pages','POST',{parent:{type:'data_source_id',data_source_id:uuid(sources.history)},properties:eventProperties(e),...(children.length?{children}:{}),notifications:{mode:'silent'}});
           run("UPDATE service_events SET notion_page_id=?,sync_state='synced',sync_error=NULL WHERE id=?",uuid(result.id),e.id);
-        }catch(error){run('UPDATE service_events SET sync_state=?,sync_error=?,attempts=attempts+1,next_attempt=? WHERE id=?',error.uncertain||e.sync_state==='uncertain'?'uncertain':'error',error.message,Date.now()+Math.max(error.retryAfter||0,Math.min(3600000,60000*2**Math.min(e.attempts,5))),e.id);}
+        }catch(error){run("UPDATE service_events SET sync_state=?,sync_error=?,attempts=attempts+1,next_attempt=? WHERE id=? AND sync_state!='synced'",error.uncertain||e.sync_state==='uncertain'?'uncertain':'error',error.message,Date.now()+Math.max(error.retryAfter||0,Math.min(3600000,60000*2**Math.min(e.attempts,5))),e.id);}
       }
       await processSummaries();
       await workRecords.flush();
@@ -431,7 +468,7 @@ export function createNotionContext(db,config,transport,options={}){
     if(!descriptions[state])return;
     addEvent(conversationId,{key:'mcp:'+draftId,kind:'contexto',summary:descriptions[state],missing:'',nextStep:state==='sent'?'Conferir entrega na central.':'Conferir resultado com a equipe.',actor:'Notion · integração',source:'Sistema',qualification:'Confirmado',messageId});
   }
-  return{workRecords,status,view:localView,lookup,link,refresh,resolveBeforeReply:resolve,queueLookup,processLookups,save,request,updateRequest,control,receivedFile,receivedMessage,receivedBusinessEcho,aiRecord,createClient,registerFromAI,processQueue,verify,integrationRecord,
-    close:async()=>{stopped=true;await Promise.allSettled([worker,lookupWorker,...refreshing.values(),...resolving.values(),...creating.values(),serial].filter(Boolean));},
+  return{workRecords,status,view:localView,lookup,link,refresh,resolveBeforeReply:resolve,queueLookup,processLookups,save,request,updateRequest,control,receivedFile,receivedMessage,receivedBusinessEcho,aiRecord,createClient,registerFromAI,processQueue,reconcileUncertain,verify,integrationRecord,
+    close:async()=>{stopped=true;await Promise.allSettled([worker,uncertainWorker,lookupWorker,...refreshing.values(),...resolving.values(),...creating.values(),serial].filter(Boolean));},
   };
 }

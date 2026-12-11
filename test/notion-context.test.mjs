@@ -246,7 +246,39 @@ test('resultado incerto de histórico é reconciliado por ID, sem repetir criaç
 test('criação incerta sem correspondência visível não é repetida automaticamente',async t=>{
   const f=await fixture(t);await f.bind();await f.app.customerContext.processQueue();
   f.remote.historyMode='invisible';const c=await f.view();await f.action('',{version:c.version,requestId:'invisible-history',summary:'Conferir resultado'},'PATCH');await f.app.customerContext.processQueue();const count=f.remote.historyCreates;
+  assert.deepEqual(await f.app.customerContext.reconcileUncertain(),{checked:1,reconciled:0,notFound:1,conflicts:0,unavailable:0,remaining:1});
   await f.app.customerContext.processQueue(true);assert.equal(f.remote.historyCreates,count);assert.equal((await f.view()).history.find(e=>e.summary==='Conferir resultado').sync_state,'uncertain');
+});
+
+test('revisão restrita do histórico confirma só o evento já existente e vinculado ao mesmo cliente',async t=>{
+  const f=await fixture(t);await f.bind();await f.app.customerContext.processQueue();
+  f.remote.historyMode='lost';const c=await f.view();
+  await f.action('',{version:c.version,requestId:'history-recovery',summary:'Verificar duplicidade'},'PATCH');
+  await f.app.customerContext.processQueue();
+  const event=(await f.view()).history.find(e=>e.summary==='Verificar duplicidade');
+  const remotePage=f.remote.rows[ids.history].find(p=>p.properties['ID do evento'].rich_text[0].text.content===event.id);
+  const path='/api/notion/reconcile-history';
+  assert.equal((await f.request(path,'POST',{})).status,401);
+  const operator={name:'Atendente',email:'reconcilie-agent@example.invalid',password:'test-only-password'};
+  await f.request('/api/agents','POST',operator,f.cookie);
+  const operatorCookie=(await f.request('/api/login','POST',operator)).cookie;
+  const callsBefore=f.remote.calls.length;
+  assert.equal((await f.request(path,'POST',{},operatorCookie)).status,403);
+  assert.equal(f.remote.calls.length,callsBefore);
+  remotePage.properties['Cliente cadastrado']=relation(ids.other);
+  const review=async()=>{const response=await f.request(path,'POST',{},f.cookie);assert.equal(response.status,200);return response.body;};
+  const conflicted={checked:1,reconciled:0,notFound:0,conflicts:1,unavailable:0,remaining:1};
+  assert.deepEqual(await review(),conflicted);
+  remotePage.properties['Cliente cadastrado']=relation(ids.client);
+  f.remote.rows[ids.history].push({...remotePage,id:randomUUID()});
+  assert.deepEqual(await review(),conflicted);
+  f.remote.rows[ids.history].pop();
+  assert.deepEqual(await review(),{checked:1,reconciled:1,notFound:0,conflicts:0,unavailable:0,remaining:0});
+  const requests=f.remote.calls.slice(callsBefore);
+  assert.equal(requests.length,3);
+  assert.ok(requests.every(call=>call.path===`data_sources/${ids.history}/query`&&call.body.filter.rich_text.equals===event.id));
+  assert.equal((await f.view()).history.find(e=>e.id===event.id).notion_page_id,remotePage.id);
+  assert.deepEqual(await review(),{checked:0,reconciled:0,notFound:0,conflicts:0,unavailable:0,remaining:0});
 });
 
 test('cadastro inicial perdido na resposta é localizado pela chave de criação antes de nova tentativa',async t=>{
