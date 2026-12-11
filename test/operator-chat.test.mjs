@@ -25,6 +25,7 @@ test('tarefa interna tem cliente fixo e contexto renovado em cada comando, sem e
   const f=fixture(t,{},async id=>{seen.push(id);return{conversation:{id,phone:'5544000000001'},summary:'Contexto '+seen.length};});
   let c=await f.chat.send(user,{message:'Localize documentos',conversationId,requestId:randomUUID()});
   assert.equal(c.conversationId,conversationId);assert.match(f.calls[0].body.prompt_context,/Contexto 1/);
+  assert.deepEqual(f.chat.list(user).chats.map(({id,conversationId,provider})=>({id,conversationId,provider})),[{id:c.id,conversationId,provider:'notion'}]);
   assert.match(f.calls[0].body.prompt_context,/aprovação humana/);
   c=await f.chat.refresh(user,c.id);
   await assert.rejects(f.chat.send(user,{chatId:c.id,conversationId:randomUUID(),message:'Outro cliente',requestId:randomUUID()}),{status:409});
