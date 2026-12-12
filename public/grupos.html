@@ -80,14 +80,14 @@ async function detail(){
  let data;
  try{data=await api('/api/groups/'+id);}catch(error){if(request!==detailRequest)return;throw error;}
  if(request!==detailRequest||groupSelect.value!==id)return;
- el('authors').textContent=data.observed_authors.length?'Autores observados: '+data.observed_authors.map(a=>a.author+' ('+a.messages+')').join(', '):'Sem autores observados.';
+ el('authors').textContent=data.observed_authors.length?'Autores observados: '+data.observed_authors.map(a=>(a.displayName||a.author)+' ('+a.messages+')').join(', '):'Sem autores observados.';
  const ids=data.messages.map(m=>m.id).join(',');
  if(ids===messageIds)return;
  messageIds=ids;
  const messages=document.createDocumentFragment();
  for(const m of data.messages){
   const item=document.createElement('div');item.className='message';
-  const author=document.createElement('strong');author.textContent=m.author;
+  const author=document.createElement('strong');author.textContent=m.displayName||m.author;
   const date=document.createElement('time');date.textContent=fmt(m.created)+' · '+(m.source==='linked_device'?'Dispositivo vinculado · '+(m.fromMe?'Enviada pela conta':'Recebida pela conta'):'Importação manual');
   const body=document.createElement('div');body.textContent=m.body;
   item.append(author,date,body);messages.append(item);

@@ -1,6 +1,20 @@
 import {createHash,randomUUID} from 'node:crypto';
 const fail=(text,status=400)=>{throw Object.assign(Error(text),{status});};
 const hash=v=>createHash('sha256').update(v).digest('hex');
+import {samePhone} from './contact-phone.mjs';
+
+export function authorLabel(author,contacts=[],profile='',fromMe=false){
+ if(fromMe)return 'Domum (você)';
+ const phone=author.match(/^(\d{8,15})(?::\d+)?@(?:c\.us|s\.whatsapp\.net)$/i)?.[1];
+ if(phone){
+  const matches=contacts.filter(c=>samePhone(c.phone,phone));
+  if(matches.length===1&&matches[0].name)return matches[0].name;
+ }
+ if(profile)return profile;
+ if(phone)return ('+'+phone).replace(/^\+55(\d{2})(\d{4,5})(\d{4})$/,'+55 ($1) $2-$3');
+ if(author.includes('@'))return 'Participante '+hash(author).slice(0,6).toUpperCase();
+ return author;
+}
 export function normalizeGroupName(value){
  const name=typeof value==='string'?value.trim():'';
  if(name.length<2||name.length>120||/[\r\n\x00-\x1f\x7f]/.test(name))fail('Nome de grupo invalido.');
@@ -30,6 +44,7 @@ export function parseGroupExport(source,order='dmy',now=Date.now()){
 export function createGroupHistory(db){
  const get=(q,...a)=>db.prepare(q).get(...a),all=(q,...a)=>db.prepare(q).all(...a),run=(q,...a)=>db.prepare(q).run(...a);
  db.exec("CREATE TABLE IF NOT EXISTS whatsapp_groups(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,created INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS whatsapp_group_messages(id TEXT PRIMARY KEY,group_id TEXT NOT NULL REFERENCES whatsapp_groups(id),author TEXT NOT NULL,body TEXT NOT NULL,created INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS idx_group_time ON whatsapp_group_messages(group_id,created);CREATE TABLE IF NOT EXISTS whatsapp_group_previews(id TEXT PRIMARY KEY,group_id TEXT NOT NULL,actor_id TEXT NOT NULL,digest TEXT NOT NULL,payload TEXT NOT NULL,expires INTEGER NOT NULL,confirmed INTEGER NOT NULL DEFAULT 0);");
+ db.exec('CREATE TABLE IF NOT EXISTS group_author_names(group_id TEXT NOT NULL,author TEXT NOT NULL,name TEXT NOT NULL,seen INTEGER NOT NULL,alias TEXT,PRIMARY KEY(group_id,author))');
  const gid=(id,m)=>'group:'+hash(JSON.stringify([id,m.author,m.created,m.body]));
  const list=()=>all('SELECT g.id,g.name,COUNT(m.id) AS message_count,COUNT(DISTINCT m.author) AS observed_authors FROM whatsapp_groups g LEFT JOIN whatsapp_group_messages m ON m.group_id=g.id GROUP BY g.id ORDER BY g.created DESC');
  const inbox=()=>all(`
@@ -68,7 +83,11 @@ export function createGroupHistory(db){
   const hasPilot=!!get("SELECT name FROM sqlite_master WHERE type='table' AND name='group_pilot_receipts'");
   const messages=all(hasPilot?'SELECT m.*,r.kind,r.from_me AS fromMe,r.received AS receivedAt FROM whatsapp_group_messages m LEFT JOIN group_pilot_receipts r ON r.id=substr(m.id,6) WHERE m.group_id=? ORDER BY m.created DESC LIMIT 300':'SELECT * FROM whatsapp_group_messages WHERE group_id=? ORDER BY created DESC LIMIT 300',id).reverse();
   const participants=all('SELECT author,COUNT(*) AS messages,MAX(created) AS last_seen FROM whatsapp_group_messages WHERE group_id=? GROUP BY author ORDER BY last_seen DESC',id);
-  return{group,messages:messages.map(m=>({...m,source:m.id.startsWith('live:')?'linked_device':'manual_export'})),historyComplete:false,observed_authors:participants,note:'Ultimas 300 mensagens armazenadas. Autores observados, nao participantes atuais. Fonte por mensagem; historico integral nao comprovado. Sem IA ou Notion automatico.'};
+  const contacts=get("SELECT name FROM sqlite_master WHERE type='table' AND name='contacts'")?all('SELECT name,phone FROM contacts'):[];
+  const names=new Map(all('SELECT author,name,alias FROM group_author_names WHERE group_id=?',id).map(r=>[r.author,r]));
+  const labels=new Map(participants.map(p=>[p.author,names.get(p.author)?.alias||authorLabel(p.author,contacts,names.get(p.author)?.name)]));
+  for(const p of participants)p.displayName=labels.get(p.author);
+  return{group,messages:messages.map(m=>({...m,displayName:m.fromMe?'Domum (você)':labels.get(m.author),source:m.id.startsWith('live:')?'linked_device':'manual_export'})),historyComplete:false,observed_authors:participants,note:'Ultimas 300 mensagens armazenadas. Autores observados, nao participantes atuais. Fonte por mensagem; historico integral nao comprovado. Sem IA ou Notion automatico.'};
  }
  function preview(id,body,actor){
   if(!get('SELECT id FROM whatsapp_groups WHERE id=?',id))fail('Grupo nao encontrado.',404);
@@ -98,7 +117,20 @@ export function createGroupHistory(db){
   const old=get('SELECT * FROM whatsapp_group_messages WHERE id=?',key);
   if(old){if(old.group_id!==id||old.author!==m.author||old.body!==m.body||old.created!==m.created)fail('Identificador de mensagem divergente.',409);return{duplicate:true};}
   run('INSERT INTO whatsapp_group_messages(id,group_id,author,body,created) VALUES(?,?,?,?,?)',key,id,m.author,m.body,m.created);
+  if(!m.fromMe&&typeof m.authorName==='string'&&m.authorName.length<=100&&/\p{L}/u.test(m.authorName)&&!/[\x00-\x1f@\u202a-\u202e\u2066-\u2069]/.test(m.authorName)){
+   run('INSERT INTO group_author_names(group_id,author,name,seen) VALUES(?,?,?,?) ON CONFLICT(group_id,author) DO UPDATE SET name=excluded.name,seen=excluded.seen WHERE excluded.seen>=seen',id,m.author,m.authorName.trim(),m.created);
+  }
   return{duplicate:false};
  }
- return{list,inbox,create,provision,detail,preview,confirm,receive};
+ function alias(id,body){
+  const name=typeof body?.name==='string'?body.name.trim():'';
+  if(!name||name.length>100||/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name))fail('Informe um nome válido de até 100 caracteres.');
+  const message=get("SELECT author FROM whatsapp_group_messages WHERE group_id=? AND id=? AND id LIKE 'live:%'",id,String(body.messageId||''));
+  if(!message)fail('Mensagem não localizada neste grupo.',404);
+  if(get("SELECT name FROM sqlite_master WHERE type='table' AND name='group_pilot_receipts'")&&
+    get('SELECT from_me FROM group_pilot_receipts WHERE id=?',body.messageId.slice(5))?.from_me)fail('Não é possível renomear a própria conta.');
+  run("INSERT INTO group_author_names(group_id,author,name,seen,alias) VALUES(?,?,'',0,?) ON CONFLICT(group_id,author) DO UPDATE SET alias=excluded.alias",id,message.author,name);
+  return{displayName:name};
+ }
+ return{list,inbox,create,provision,detail,preview,confirm,receive,alias};
 }

@@ -358,7 +358,7 @@ export function createCentral(config = process.env, transport = fetch, options =
         if(url.pathname==='/api/groups/pilot-status'&&req.method==='GET')return reply(200,groupPilot.status());
         if(url.pathname==='/api/groups'&&req.method==='GET')return reply(200,{groups:groupHistory.list(),pilot:groupPilot.status(),aiResponses:false});
         if(url.pathname==='/api/groups'&&req.method==='POST')return reply(201,groupHistory.create(body));
-        const match=url.pathname.match(/^\/api\/groups\/([a-f0-9-]{36})(?:\/(preview|confirm))?$/i);
+        const match=url.pathname.match(/^\/api\/groups\/([a-f0-9-]{36})(?:\/(preview|confirm|alias))?$/i);
         if(match&&req.method==='GET'&&!match[2])return reply(200,groupHistory.detail(match[1]));
         if(match&&req.method==='POST'&&match[2])return reply(200,groupHistory[match[2]](match[1],body,user));
         fail(405,'Metodo nao permitido.');
@@ -675,7 +675,7 @@ export function createCentral(config = process.env, transport = fetch, options =
           if(['sticker','audio'].includes(attachment?.kind)&&text)fail(400,'Envie o áudio ou figurinha sem legenda. A mensagem de texto pode ser enviada separadamente.');
           if(c.status!=='open')fail(409,'Reabra a conversa antes de responder.');
           if(live&&!ready)fail(503,'A conexão com o WhatsApp ainda não foi configurada.');
-          if(live&&(!c.last_inbound||now()-c.last_inbound>24*3600000))fail(409,'A janela de 24 horas terminou. O retorno pela API exige um modelo aprovado; use o aplicativo Business para este contato.');
+          if(live&&(!c.last_inbound||now()-c.last_inbound>=24*3600000))fail(409,'A janela de 24 horas terminou. O retorno pela API exige um modelo aprovado; use o aplicativo Business para este contato.');
           ai.pause(c.id);
           const id=randomUUID(),at=now(),signed=`*${user.signatureName}:* ${text||({image:'[Imagem]',document:'[Documento]',sticker:'[Figurinha]',audio:'[Áudio]'})[attachment?.kind]}`;
           run('INSERT INTO messages(id,conversation_id,request_id,direction,body,agent_id,agent_name,status,created) VALUES(?,?,?,?,?,?,?,?,?)',id,c.id,requestId,'out',signed,user.id,user.signatureName,live?'sending':'simulated',at);
