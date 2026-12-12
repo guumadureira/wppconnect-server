@@ -43,6 +43,20 @@ export function createGroupPilot(db,config,history){
  CREATE TABLE IF NOT EXISTS group_pilot_receipts(id TEXT PRIMARY KEY,group_id TEXT NOT NULL,kind TEXT NOT NULL,from_me INTEGER NOT NULL,received INTEGER NOT NULL);`);
  const get=(s,...p)=>db.prepare(s).get(...p),run=(s,...p)=>db.prepare(s).run(...p);
  run('INSERT OR IGNORE INTO group_pilot_state(session) VALUES(?)',session);
+ // One-time cleanup of an empty manual entry reported on 2026-12-12.
+ // Match only the original name and creation window. Never touch a linked group.
+ const cutoff=1797096432811;
+ const targetHash='bcf4c9185cbbddb8a777398001147716e08043435ce8023210ed61bcd80a8880';
+ const candidate=db.prepare('SELECT id,name FROM whatsapp_groups WHERE created<=?').all(cutoff)
+  .find(row=>digest(row.name)===targetHash);
+ if(candidate&&![...bindings.values()].some(id=>id.toLowerCase()===candidate.id.toLowerCase())){
+  const removed=run(`DELETE FROM whatsapp_groups WHERE id=? AND name=? AND created<=?
+   AND NOT EXISTS(SELECT 1 FROM whatsapp_group_messages WHERE group_id=whatsapp_groups.id)
+   AND NOT EXISTS(SELECT 1 FROM whatsapp_group_previews WHERE group_id=whatsapp_groups.id)
+   AND NOT EXISTS(SELECT 1 FROM group_author_names WHERE group_id=whatsapp_groups.id)
+   AND NOT EXISTS(SELECT 1 FROM group_pilot_receipts WHERE group_id=whatsapp_groups.id)`,candidate.id,candidate.name,cutoff);
+  console.info('Empty group cleanup 20261212:',removed.changes);
+ }else console.info('Empty group cleanup 20261212: absent or linked');
  const notebookKey=config.GROUP_PILOT_NOTEBOOK_KEY;
  const notebookSession='domum-notebook';
  const paired=notebookKey?.length>=32 && session!==notebookSession;
