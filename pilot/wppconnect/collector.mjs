@@ -29,6 +29,7 @@ const outboxFile=localTarget?'outbox.sqlite':`outbox-${targetId}.sqlite`;
 const db=discovery?null:new DatabaseSync(resolve(directory,outboxFile));
 const collector=discovery?null:createGroupCollector(db,{
  session,
+ allGroups:process.env.GROUP_PILOT_ALL_GROUPS==='true',
  bindings:process.env.GROUP_PILOT_BINDINGS_JSON,
  key:String(process.env.GROUP_PILOT_KEY||''),
  target:target.href
