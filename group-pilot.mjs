@@ -34,7 +34,10 @@ export function createGroupPilot(db,config,history){
  if(!enabled)return{enabled:false,receive:()=>fail(404,'Piloto nao habilitado.'),status:()=>({enabled:false})};
  const key=String(config.GROUP_PILOT_KEY||''),session=config.GROUP_PILOT_SESSION;
  if(key.length<32||!sessionPattern.test(session||''))fail(400,'Configure a credencial e a sessao privadas do piloto.');
- const {bindings,names}=readPilotBindings(config.GROUP_PILOT_BINDINGS_JSON);
+ const allGroups=config.GROUP_PILOT_ALL_GROUPS==='true';
+ const configured=config.GROUP_PILOT_BINDINGS_JSON;
+ const {bindings,names}=allGroups && (!configured || configured.trim()==='[]')
+  ? {bindings:new Map(),names:new Map()} : readPilotBindings(configured);
  if(names.size)history.provision(names);
  db.exec(`CREATE TABLE IF NOT EXISTS group_pilot_state(session TEXT PRIMARY KEY,last_event INTEGER,last_heartbeat INTEGER,connected INTEGER NOT NULL DEFAULT 0,queued INTEGER NOT NULL DEFAULT 0,gaps INTEGER NOT NULL DEFAULT 0,received INTEGER NOT NULL DEFAULT 0,duplicates INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS group_pilot_receipts(id TEXT PRIMARY KEY,group_id TEXT NOT NULL,kind TEXT NOT NULL,from_me INTEGER NOT NULL,received INTEGER NOT NULL);`);
@@ -59,14 +62,19 @@ export function createGroupPilot(db,config,history){
    return{accepted:true};
   }
   const m=event.message;
-  if(event.event!=='message'||!m||!bindings.has(m.jid))fail(403,'Grupo nao autorizado.');
+  if(event.event!=='message'||!m||!(bindings.has(m.jid)||(allGroups&&typeof m.jid==='string'&&jidPattern.test(m.jid))))fail(403,'Grupo nao autorizado.');
   if(!validText(m.id,512)||!validText(m.author,160)||!validText(m.body,8000)||!['text','image','document','audio','video','sticker','unsupported'].includes(m.kind)||typeof m.fromMe!=='boolean'||!Number.isSafeInteger(m.created)||m.created<946684800000||m.created>now+300000)fail(400,'Mensagem de grupo invalida.');
-  const groupId=bindings.get(m.jid),receipt=digest(JSON.stringify([session,m.id]));
+  const groupId=bindings.get(m.jid)??digest(JSON.stringify([session,m.jid])).slice(0,32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5'),receipt=digest(JSON.stringify([session,m.id]));
   const old=get('SELECT * FROM group_pilot_receipts WHERE id=?',receipt);
   if(old&&(old.group_id!==groupId||old.kind!==m.kind||old.from_me!==Number(m.fromMe)))fail(409,'Identificador de mensagem divergente.');
   if(!old&&get('SELECT COUNT(*) AS n FROM whatsapp_group_messages WHERE group_id=?',groupId).n>=10000)fail(507,'Limite do piloto atingido. Confira armazenamento e cobertura.');
   db.exec('BEGIN IMMEDIATE');
   try{
+   if(!bindings.has(m.jid)&&!get('SELECT id FROM whatsapp_groups WHERE id=?',groupId)){
+    let name=String(m.groupName||m.jid).trim().slice(0,100)||m.jid;
+    while(get('SELECT id FROM whatsapp_groups WHERE name=?',name))name+=' ('+m.jid.split('@')[0]+')';
+    run('INSERT INTO whatsapp_groups VALUES(?,?,?)',groupId,name,now);
+   }
    const result=history.receive(groupId,{...m,session});
    run('INSERT OR IGNORE INTO group_pilot_receipts VALUES(?,?,?,?,?)',receipt,groupId,m.kind,Number(m.fromMe),now);
    run('UPDATE group_pilot_state SET last_event=MAX(COALESCE(last_event,0),?),received=received+?,duplicates=duplicates+? WHERE session=?',now,Number(!result.duplicate),Number(result.duplicate),session);
@@ -99,11 +107,11 @@ export function groupMessage(message,allowed,now=Date.now()){
 }
 
 /** Durable local outbox: retry the same event, stop collecting on capacity gap. */
-export function createGroupCollector(db,{session,bindings,key,target},transport=fetch){
+export function createGroupCollector(db,{session,bindings,key,target,allGroups=false},transport=fetch){
  if(!sessionPattern.test(session||'')||key.length<32)fail(400,'Configuracao privada do coletor invalida.');
  const endpoint=new URL(target);
  if(endpoint.username||endpoint.password||endpoint.search||endpoint.hash||endpoint.pathname!=='/webhooks/group-pilot'||!(endpoint.protocol==='https:'||endpoint.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(endpoint.hostname)))fail(400,'Destino HTTPS ou loopback invalido.');
- const allowed=pilotBindings(bindings);
+ const allowed=allGroups?{has:jid=>typeof jid==='string'&&jidPattern.test(jid)}:pilotBindings(bindings);
  db.exec(`CREATE TABLE IF NOT EXISTS group_collector_outbox(id TEXT PRIMARY KEY,payload TEXT NOT NULL,created INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS group_collector_state(id INTEGER PRIMARY KEY CHECK(id=1),gaps INTEGER NOT NULL DEFAULT 0);INSERT OR IGNORE INTO group_collector_state(id) VALUES(1);`);
  const get=(s,...p)=>db.prepare(s).get(...p),run=(s,...p)=>db.prepare(s).run(...p);
  let connected=false,busy=false,closed=false;
@@ -116,6 +124,7 @@ export function createGroupCollector(db,{session,bindings,key,target},transport=
    if(raw?.isGroupMsg===true&&allowed.has(jid)&&!raw.isNotification&&raw.isMdHistoryMsg!==true)run('UPDATE group_collector_state SET gaps=gaps+1 WHERE id=1');
    return false;
   }
+  if(allGroups)m.groupName=String(raw.chat?.name||raw.chat?.formattedTitle||m.jid).slice(0,100);
   const id=digest(JSON.stringify([session,m.id])),payload=JSON.stringify({session,event:'message',message:m});
   const old=get('SELECT payload FROM group_collector_outbox WHERE id=?',id);
   if(old){
