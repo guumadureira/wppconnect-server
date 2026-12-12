@@ -136,3 +136,29 @@ test('piloto integrado nunca envia WhatsApp, invoca IA ou escreve Notion',async 
  assert.equal((await fetch(base+'/webhooks/group-pilot',{method:'POST',headers:{'content-type':'application/json',...signPilot(raw,key)},body:raw})).status,200);
  assert.equal((await fetch(base+'/api/groups/pilot-status')).status,401);
 });
+
+test('automatic groups recover missing titles without importing inactive groups',async()=>{
+ const db=new DatabaseSync(':memory:');
+ const history=createGroupHistory(db);
+ const pilot=createGroupPilot(db,{GROUP_PILOT_ENABLED:'true',GROUP_PILOT_ALL_GROUPS:'true',GROUP_PILOT_SESSION:session,GROUP_PILOT_KEY:key},history);
+ const collector=createGroupCollector(db,{session,key,allGroups:true,target:'https://example.org/webhooks/group-pilot'},async(url,{body,headers})=>{
+  const result=pilot.receive(Buffer.from(body),headers);
+  return {ok:true,json:async()=>result};
+ });
+ collector.setConnected(true);
+ collector.accept(message());
+ await collector.flush();
+ const original=history.list()[0];
+ assert.equal(original.name,jid);
+ await collector.syncTitles(async ids=>{
+  assert.deepEqual(ids,[jid]);
+  return [{jid,name:'Obra teste'},{jid:'999999@g.us',name:'Inativo'}];
+ });
+ assert.equal(history.list().length,1);
+ assert.deepEqual({...history.list()[0]},{...original,name:'Obra teste'});
+ collector.accept(message({id:'next',chat:{name:'Outro nome'}}));
+ await collector.flush();
+ assert.equal(history.list()[0].name,'Obra teste');
+ assert.equal(history.list()[0].message_count,2);
+ db.close();
+});

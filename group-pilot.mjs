@@ -47,6 +47,19 @@ export function createGroupPilot(db,config,history){
  const notebookSession='domum-notebook';
  const paired=notebookKey?.length>=32 && session!==notebookSession;
  if(paired)run('INSERT OR IGNORE INTO group_pilot_state(session) VALUES(?)',notebookSession);
+
+ const automaticId=jid=>digest(JSON.stringify([session,jid])).slice(0,32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
+ function repairName(jid,title){
+  if(!jidPattern.test(jid)||bindings.has(jid)||typeof title!=='string')return false;
+  const name=title.trim().slice(0,100);
+  if(!validText(name,100)||/@g\.us$/i.test(name))return false;
+  const id=automaticId(jid);
+  let candidate=name;
+  for(let suffix=2;get('SELECT id FROM whatsapp_groups WHERE name=?',candidate);suffix++){
+   candidate=name+' ('+suffix+')';
+  }
+  return run('UPDATE whatsapp_groups SET name=? WHERE id=? AND name=?',candidate,id,jid).changes===1;
+ }
  let until=0,requests=0;
  function receive(raw,headers,now=Date.now()){
   if(!Buffer.isBuffer(raw)||raw.length>32768)fail(413,'Evento excede o limite.');
@@ -61,6 +74,16 @@ export function createGroupPilot(db,config,history){
   if(now>=until){until=now+60000;requests=0;}if(++requests>120)fail(429,'Aguarde a proxima janela do piloto.');
   let event;try{event=JSON.parse(raw.toString('utf8'));}catch{fail(400,'JSON invalido.');}
   if(!event||event.session!==source)fail(403,'Sessao nao autorizada.');
+  if(allGroups&&event.event==='groupTitles'){
+   if(!Array.isArray(event.titles)||event.titles.length>40)fail(400,'Lista de nomes invalida.');
+   let updated=0;
+   for(const entry of event.titles){
+    if(typeof entry?.jid==='string'&&repairName(entry.jid,entry.name))updated++;
+   }
+   const pending=db.prepare("SELECT id,name FROM whatsapp_groups WHERE name LIKE '%@g.us'").all()
+    .filter(row=>jidPattern.test(row.name)&&row.id===automaticId(row.name)).map(row=>row.name);
+   return {accepted:true,pending,updated};
+  }
   if(event.event==='heartbeat'){
    if(typeof event.connected!=='boolean'||!Number.isSafeInteger(event.at)||Math.abs(now-event.at)>120000||![event.queued,event.gaps].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=1000000))fail(400,'Estado do coletor invalido.');
    // A delayed heartbeat cannot replace a newer connection state.
@@ -70,17 +93,16 @@ export function createGroupPilot(db,config,history){
   const m=event.message;
   if(event.event!=='message'||!m||!(bindings.has(m.jid)||(allGroups&&typeof m.jid==='string'&&jidPattern.test(m.jid))))fail(403,'Grupo nao autorizado.');
   if(!validText(m.id,512)||!validText(m.author,160)||!validText(m.body,8000)||!['text','image','document','audio','video','sticker','unsupported'].includes(m.kind)||typeof m.fromMe!=='boolean'||!Number.isSafeInteger(m.created)||m.created<946684800000||m.created>now+300000)fail(400,'Mensagem de grupo invalida.');
-  const groupId=bindings.get(m.jid)??digest(JSON.stringify([session,m.jid])).slice(0,32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5'),receipt=digest(JSON.stringify([session,m.id]));
+  const groupId=bindings.get(m.jid)??automaticId(m.jid),receipt=digest(JSON.stringify([session,m.id]));
   const old=get('SELECT * FROM group_pilot_receipts WHERE id=?',receipt);
   if(old&&(old.group_id!==groupId||old.kind!==m.kind||old.from_me!==Number(m.fromMe)))fail(409,'Identificador de mensagem divergente.');
   if(!old&&get('SELECT COUNT(*) AS n FROM whatsapp_group_messages WHERE group_id=?',groupId).n>=10000)fail(507,'Limite do piloto atingido. Confira armazenamento e cobertura.');
   db.exec('BEGIN IMMEDIATE');
   try{
    if(!bindings.has(m.jid)&&!get('SELECT id FROM whatsapp_groups WHERE id=?',groupId)){
-    let name=String(m.groupName||m.jid).trim().slice(0,100)||m.jid;
-    while(get('SELECT id FROM whatsapp_groups WHERE name=?',name))name+=' ('+m.jid.split('@')[0]+')';
-    run('INSERT INTO whatsapp_groups VALUES(?,?,?)',groupId,name,now);
+    run('INSERT INTO whatsapp_groups VALUES(?,?,?)',groupId,m.jid,now);
    }
+   if(allGroups)repairName(m.jid,m.groupName);
    const result=history.receive(groupId,{...m,session});
    run('INSERT OR IGNORE INTO group_pilot_receipts VALUES(?,?,?,?,?)',receipt,groupId,m.kind,Number(m.fromMe),now);
    run('UPDATE group_pilot_state SET last_event=MAX(COALESCE(last_event,0),?),received=received+?,duplicates=duplicates+? WHERE session=?',now,Number(!result.duplicate),Number(result.duplicate),session);
@@ -136,13 +158,15 @@ export function createGroupCollector(db,{session,bindings,key,target,allGroups=f
    if(raw?.isGroupMsg===true&&allowed.has(jid)&&!raw.isNotification&&raw.isMdHistoryMsg!==true)run('UPDATE group_collector_state SET gaps=gaps+1 WHERE id=1');
    return false;
   }
-  if(allGroups)m.groupName=String(raw.chat?.name||raw.chat?.formattedTitle||m.jid).slice(0,100);
+  if(allGroups)m.groupName=String(raw.chat?.groupMetadata?.subject||raw.chat?.name||raw.chat?.formattedTitle||m.jid).slice(0,100);
   const id=digest(JSON.stringify([session,m.id])),payload=JSON.stringify({session,event:'message',message:m});
   const old=get('SELECT payload FROM group_collector_outbox WHERE id=?',id);
   if(old){
    // A contact rename does not change the queued event's identity.
    const event=JSON.parse(old.payload);
    delete event.message.authorName;
+   delete event.message.groupName;
+   delete m.groupName;
    delete m.authorName;
    if(JSON.stringify(event)!==JSON.stringify({session,event:'message',message:m})){
     run('UPDATE group_collector_state SET gaps=gaps+1 WHERE id=1');closed=true;
@@ -152,10 +176,10 @@ export function createGroupCollector(db,{session,bindings,key,target,allGroups=f
   if(state().queued>=1000){run('UPDATE group_collector_state SET gaps=gaps+1 WHERE id=1');closed=true;return false;}
   run('INSERT INTO group_collector_outbox VALUES(?,?,?)',id,payload,Date.now());return true;
  }
- async function post(payload){
+ async function post(payload,details=false){
   const response=await transport(endpoint.href,{method:'POST',headers:{'content-type':'application/json',...signPilot(payload,key)},body:payload,redirect:'error',signal:AbortSignal.timeout(10000)});
   if(!response.ok)return false;
-  try{return(await response.json()).accepted===true;}catch{return false;}
+  try{const result=await response.json();return result.accepted===true&&(details?result:true);}catch{return false;}
  }
  async function flush(){
   if(busy)return;busy=true;
@@ -169,5 +193,16 @@ export function createGroupCollector(db,{session,bindings,key,target,allGroups=f
    }
   }catch{/* The durable queue remains; never log private messages or errors. */}finally{busy=false;}
  }
- return{accept,flush,state,setConnected:value=>{connected=value===true;},stop:()=>{closed=true;connected=false;}};
+ async function syncTitles(lookup){
+  if(!allGroups||!connected||closed)return;
+  const exchange=titles=>post(JSON.stringify({session,event:'groupTitles',titles}),true);
+  const result=await exchange([]);
+  if(!result?.pending?.length)return;
+  const titles=await lookup(result.pending);
+  for(let i=0;i<titles.length;i+=40){
+   const reply=await exchange(titles.slice(i,i+40));
+   if(reply?.updated)console.info('Grupos identificados:',reply.updated);
+  }
+ }
+ return{accept,flush,syncTitles,state,setConnected:value=>{connected=value===true;},stop:()=>{closed=true;connected=false;}};
 }

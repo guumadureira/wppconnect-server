@@ -95,11 +95,30 @@ try{
    try{collector.setConnected(await client.getConnectionState()==='CONNECTED');}catch{collector.setConnected(false);}
    if(collector.state().connected)rmSync(qrFile,{force:true});
    await collector.flush();
+   try{
+    await collector.syncTitles(ids=>client.page.evaluate(async pending=>{
+     const wanted=new Set(pending);
+     const names=new Map();
+     const options={onlyGroups:true,ignoreGroupMetadata:true};
+     const lists=await Promise.allSettled([WPP.chat.list(options),WPP.chat.list({...options,onlyArchived:true})]);
+     for(const list of lists){
+      if(list.status!=='fulfilled')continue;
+      for(const chat of list.value){
+       const jid=chat.id?._serialized??chat.id?.toString();
+       if(!wanted.has(jid))continue;
+       const name=[chat.groupMetadata?.subject,chat.name,chat.formattedTitle]
+        .find(value=>typeof value==='string'&&value.trim()&&!value.endsWith('@g.us'));
+       if(name)names.set(jid,name.trim().slice(0,100));
+      }
+     }
+     return Array.from(names,([jid,name])=>({jid,name}));
+    },ids));
+   }catch{console.warn('Nova tentativa de identificar grupos no proximo ciclo.');}
   })().finally(()=>{ticking=null;});return ticking;
  };
  await tick();
  timer=setInterval(()=>{void tick();},30000);
- console.info('Piloto de leitura iniciado. Apenas grupos selecionados; sem envios e sem recuperacao retroativa.');
+ console.info(process.env.GROUP_PILOT_ALL_GROUPS==='true'?'Todos os grupos com mensagens novas':'Apenas grupos selecionados');
  const stop=async()=>{
   if(closing)return;closing=true;clearInterval(timer);collector.stop();await ticking;
   await collector.flush();await client.close();db.close();rmSync(qrFile,{force:true});
