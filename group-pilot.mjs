@@ -88,10 +88,14 @@ export function groupMessage(message,allowed,now=Date.now()){
  if(!allowed.has(jid))return null;
  const kind=({chat:'text',image:'image',document:'document',ptt:'audio',audio:'audio',video:'video',sticker:'sticker'})[message.type]||'unsupported';
  const created=Number(message.timestamp)*1000;
- const author=typeof message.author==='string'?message.author:'';
+ const author=typeof message.author==='string'?message.author:message.author?._serialized;
+ const sender=message.sender;
+ const senderId=typeof sender?.id==='string'?sender.id:sender?.id?._serialized;
+ const label=!message.fromMe&&(!senderId||senderId===author)&&[sender?.name,sender?.pushname,message.notifyName]
+   .find(v=>typeof v==='string'&&v.trim()&&v.length<=100&&!/[\x00-\x1f@\u202a-\u202e\u2066-\u2069]/i.test(v)&&/\p{L}/u.test(v));
  const body=kind==='text'?message.body:'['+kind+' — conteudo nao coletado no piloto]';
  if(!validText(message.id,512)||!validText(author,160)||!validText(body,8000)||!Number.isSafeInteger(created)||created<946684800000||created>now+300000)return null;
- return{jid,id:message.id,author,body,kind,created,fromMe:message.fromMe===true};
+ return{jid,id:message.id,author,...(label?{authorName:label.trim()}:{}),body,kind,created,fromMe:message.fromMe===true};
 }
 
 /** Durable local outbox: retry the same event, stop collecting on capacity gap. */
@@ -114,7 +118,16 @@ export function createGroupCollector(db,{session,bindings,key,target},transport=
   }
   const id=digest(JSON.stringify([session,m.id])),payload=JSON.stringify({session,event:'message',message:m});
   const old=get('SELECT payload FROM group_collector_outbox WHERE id=?',id);
-  if(old){if(old.payload!==payload){run('UPDATE group_collector_state SET gaps=gaps+1 WHERE id=1');closed=true;}return false;}
+  if(old){
+   // A contact rename does not change the queued event's identity.
+   const event=JSON.parse(old.payload);
+   delete event.message.authorName;
+   delete m.authorName;
+   if(JSON.stringify(event)!==JSON.stringify({session,event:'message',message:m})){
+    run('UPDATE group_collector_state SET gaps=gaps+1 WHERE id=1');closed=true;
+   }
+   return false;
+  }
   if(state().queued>=1000){run('UPDATE group_collector_state SET gaps=gaps+1 WHERE id=1');closed=true;return false;}
   run('INSERT INTO group_collector_outbox VALUES(?,?,?)',id,payload,Date.now());return true;
  }
