@@ -43,6 +43,10 @@ export function createGroupPilot(db,config,history){
  CREATE TABLE IF NOT EXISTS group_pilot_receipts(id TEXT PRIMARY KEY,group_id TEXT NOT NULL,kind TEXT NOT NULL,from_me INTEGER NOT NULL,received INTEGER NOT NULL);`);
  const get=(s,...p)=>db.prepare(s).get(...p),run=(s,...p)=>db.prepare(s).run(...p);
  run('INSERT OR IGNORE INTO group_pilot_state(session) VALUES(?)',session);
+ const notebookKey=config.GROUP_PILOT_NOTEBOOK_KEY;
+ const notebookSession='domum-notebook';
+ const paired=notebookKey?.length>=32 && session!==notebookSession;
+ if(paired)run('INSERT OR IGNORE INTO group_pilot_state(session) VALUES(?)',notebookSession);
  let until=0,requests=0;
  function receive(raw,headers,now=Date.now()){
   if(!Buffer.isBuffer(raw)||raw.length>32768)fail(413,'Evento excede o limite.');
@@ -51,14 +55,16 @@ export function createGroupPilot(db,config,history){
   const time=headers['x-group-time'],signature=headers['x-group-signature'];
   if(typeof time!=='string'||!/^\d{13}$/.test(time)||Math.abs(now-Number(time))>120000)fail(403,'Evento sem autenticacao atual.');
   const expected=signPilot(raw,key,time)['x-group-signature'];
-  if(typeof signature!=='string'||signature.length!==expected.length||!timingSafeEqual(Buffer.from(signature),Buffer.from(expected)))fail(403,'Assinatura invalida.');
+  const matches=value=>typeof signature==='string'&&Buffer.byteLength(signature)===value.length&&timingSafeEqual(Buffer.from(signature),Buffer.from(value));
+  const source=matches(expected)?session:paired&&matches(signPilot(raw,notebookKey,time)['x-group-signature'])?notebookSession:null;
+  if(!source)fail(403,'Assinatura invalida.');
   if(now>=until){until=now+60000;requests=0;}if(++requests>120)fail(429,'Aguarde a proxima janela do piloto.');
   let event;try{event=JSON.parse(raw.toString('utf8'));}catch{fail(400,'JSON invalido.');}
-  if(!event||event.session!==session)fail(403,'Sessao nao autorizada.');
+  if(!event||event.session!==source)fail(403,'Sessao nao autorizada.');
   if(event.event==='heartbeat'){
    if(typeof event.connected!=='boolean'||!Number.isSafeInteger(event.at)||Math.abs(now-event.at)>120000||![event.queued,event.gaps].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=1000000))fail(400,'Estado do coletor invalido.');
    // A delayed heartbeat cannot replace a newer connection state.
-   run('UPDATE group_pilot_state SET connected=?,last_heartbeat=?,queued=?,gaps=MAX(gaps,?) WHERE session=? AND COALESCE(last_heartbeat,0)<?',Number(event.connected),event.at,event.queued,event.gaps,session,event.at);
+   run('UPDATE group_pilot_state SET connected=?,last_heartbeat=?,queued=?,gaps=MAX(gaps,?) WHERE session=? AND COALESCE(last_heartbeat,0)<?',Number(event.connected),event.at,event.queued,event.gaps,source,event.at);
    return{accepted:true};
   }
   const m=event.message;
@@ -83,7 +89,13 @@ export function createGroupPilot(db,config,history){
  }
  function status(now=Date.now()){
   const row=get('SELECT * FROM group_pilot_state WHERE session=?',session);
-  const online=!!row.connected&&row.last_heartbeat>now-90000;
+  const laptop=paired?get('SELECT * FROM group_pilot_state WHERE session=?',notebookSession):null;
+  const online=[row,laptop].some(state=>state?.connected&&state.last_heartbeat>now-90000);
+  if(laptop){
+   row.last_heartbeat=Math.max(row.last_heartbeat,laptop.last_heartbeat)||null;
+   row.queued+=laptop.queued;
+   row.gaps+=laptop.gaps;
+  }
   return{enabled:true,online,configuredGroups:bindings.size,lastEventAt:row.last_event,lastHeartbeatAt:row.last_heartbeat,queued:row.queued,observedGaps:row.gaps,received:row.received,duplicates:row.duplicates,coverage:row.gaps?'gap_detected':'since_connection_only',historyComplete:false,mediaContentAvailable:false,aiResponses:false,notionSync:false};
  }
  return{enabled,receive,status};
