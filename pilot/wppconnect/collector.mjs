@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {mkdirSync,chmodSync,writeFileSync,rmSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
-import {createGroupCollector} from '../../group-pilot.mjs';
+import {createGroupCollector,probeCollector} from '../../group-pilot.mjs';
 
 // Explicitly launched on the private pilot computer, never by npm start at root.
 if(process.env.GROUP_COLLECTOR_ENABLED!=='true')throw Error('Coletor desligado. Configure o piloto privado antes de iniciar.');
@@ -92,11 +92,13 @@ try{
  const tick=()=>{
   if(ticking||closing)return ticking;
   ticking=(async()=>{
-   try{collector.setConnected(await client.getConnectionState()==='CONNECTED');}catch{collector.setConnected(false);}
+   try{collector.setConnected(await probeCollector(()=>client.getConnectionState())==='CONNECTED');}catch{collector.setConnected(false);}
    if(collector.state().connected)rmSync(qrFile,{force:true});
    await collector.flush();
+   const health=collector.state();
+   console.info(new Date().toLocaleTimeString(),health.connected?'WhatsApp conectado':'WhatsApp sem sinal','Fila',health.queued,'Lacunas',health.gaps,'Central',health.delivery);
    try{
-    await collector.syncTitles(ids=>client.page.evaluate(async pending=>{
+    await collector.syncTitles(ids=>probeCollector(()=>client.page.evaluate(async pending=>{
      const wanted=new Set(pending);
      const names=new Map();
      const options={onlyGroups:true,ignoreGroupMetadata:true};
@@ -112,12 +114,13 @@ try{
       }
      }
      return Array.from(names,([jid,name])=>({jid,name}));
-    },ids));
+    },ids)));
    }catch{console.warn('Nova tentativa de identificar grupos no proximo ciclo.');}
   })().finally(()=>{ticking=null;});return ticking;
  };
- await tick();
- timer=setInterval(()=>{void tick();},30000);
+ const poll=()=>tick().catch(()=>console.warn('Falha de leitura. Nova tentativa em 30 segundos.'));
+ await poll();
+ timer=setInterval(()=>{void poll();},30000);
  console.info(process.env.GROUP_PILOT_ALL_GROUPS==='true'?'Todos os grupos com mensagens novas':'Apenas grupos selecionados');
  const stop=async()=>{
   if(closing)return;closing=true;clearInterval(timer);collector.stop();await ticking;
@@ -132,3 +135,4 @@ try{
  console.error(`Coletor interrompido na etapa de ${stage}.`);
  process.exitCode=1;
 }
+

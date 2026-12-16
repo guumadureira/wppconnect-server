@@ -167,8 +167,8 @@ export function createGroupCollector(db,{session,bindings,key,target,allGroups=f
  const allowed=allGroups?{has:jid=>typeof jid==='string'&&jidPattern.test(jid)}:pilotBindings(bindings);
  db.exec(`CREATE TABLE IF NOT EXISTS group_collector_outbox(id TEXT PRIMARY KEY,payload TEXT NOT NULL,created INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS group_collector_state(id INTEGER PRIMARY KEY CHECK(id=1),gaps INTEGER NOT NULL DEFAULT 0);INSERT OR IGNORE INTO group_collector_state(id) VALUES(1);`);
  const get=(s,...p)=>db.prepare(s).get(...p),run=(s,...p)=>db.prepare(s).run(...p);
- let connected=false,busy=false,closed=false;
- const state=()=>({queued:get('SELECT COUNT(*) AS n FROM group_collector_outbox').n,gaps:get('SELECT gaps FROM group_collector_state WHERE id=1').gaps,connected});
+ let connected=false,busy=false,closed=false,delivery='aguardando';
+ const state=()=>({queued:get('SELECT COUNT(*) AS n FROM group_collector_outbox').n,gaps:get('SELECT gaps FROM group_collector_state WHERE id=1').gaps,connected,delivery});
  function accept(raw){
   if(closed)return false;
   const m=groupMessage(raw,allowed);
@@ -197,14 +197,18 @@ export function createGroupCollector(db,{session,bindings,key,target,allGroups=f
  }
  async function post(payload,details=false){
   const response=await transport(endpoint.href,{method:'POST',headers:{'content-type':'application/json',...signPilot(payload,key)},body:payload,redirect:'error',signal:AbortSignal.timeout(10000)});
-  if(!response.ok)return !details&&[400,409,413,422].includes(response.status)?'rejected':false;
+  if(!response.ok)delivery='HTTP '+response.status;
+  if(!response.ok)return !details&&[400,403,409,413,422,507].includes(response.status)?'rejected':false;
   try{const result=await response.json();return result.accepted===true&&(details?result:true);}catch{return false;}
  }
  async function flush(){
   if(busy)return;busy=true;
   try{
    const heartbeat=JSON.stringify({session,event:'heartbeat',connected,at:Date.now(),queued:state().queued,gaps:state().gaps});
-   if(await post(heartbeat)!==true)return;
+   delivery='sem resposta';
+   const reply=await post(heartbeat);
+   if(reply!==true)return;
+   delivery='conectada';
    const rows=db.prepare('SELECT * FROM group_collector_outbox ORDER BY created,rowid LIMIT 20').all();
    for(const row of rows){
     const outcome=await post(row.payload);
@@ -232,3 +236,12 @@ export function createGroupCollector(db,{session,bindings,key,target,allGroups=f
  return{accept,flush,syncTitles,state,setConnected:value=>{connected=value===true;},stop:()=>{closed=true;connected=false;}};
 }
 
+
+// Keep the outbox moving even when a Chromium call stops responding.
+export async function probeCollector(read,ms=8000){
+ let timer;
+ try{
+  const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('timeout')),ms);});
+  return await Promise.race([deadline,Promise.resolve().then(read)]);
+ }finally{clearTimeout(timer);}
+}

@@ -187,3 +187,8 @@ test('diagnóstico separa falta de sinal, sessão desconectada e fila sem expor 
  assert.equal(f.pilot.status(now+91000).devices[0].state,'stale');
  f.db.close();
 });
+test('consulta travada expira e nova leitura funciona',async()=>{
+ const {probeCollector}=await import('../group-pilot.mjs');
+ await assert.rejects(probeCollector(()=>new Promise(()=>{}),10),/timeout/);
+ assert.equal(await probeCollector(()=>Promise.resolve('CONNECTED')),'CONNECTED');
+});
