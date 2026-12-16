@@ -127,12 +127,16 @@ export function createGroupPilot(db,config,history){
   const row=get('SELECT * FROM group_pilot_state WHERE session=?',session);
   const laptop=paired?get('SELECT * FROM group_pilot_state WHERE session=?',notebookSession):null;
   const online=[row,laptop].some(state=>state?.connected&&state.last_heartbeat>now-90000);
+  const devices=[row,laptop].filter(Boolean).map(d=>({
+   state:!d.last_heartbeat?'never':d.last_heartbeat<=now-90000?'stale':d.connected?'online':'disconnected',
+   signal:d.last_heartbeat,queued:d.queued,gaps:d.gaps
+  }));
   if(laptop){
    row.last_heartbeat=Math.max(row.last_heartbeat,laptop.last_heartbeat)||null;
    row.queued+=laptop.queued;
    row.gaps+=laptop.gaps;
   }
-  return{enabled:true,online,configuredGroups:bindings.size,lastEventAt:row.last_event,lastHeartbeatAt:row.last_heartbeat,queued:row.queued,observedGaps:row.gaps,received:row.received,duplicates:row.duplicates,coverage:row.gaps?'gap_detected':'since_connection_only',historyComplete:false,mediaContentAvailable:false,aiResponses:false,notionSync:false};
+  return{enabled:true,online,devices,allGroups,configuredGroups:bindings.size,lastEventAt:row.last_event,lastHeartbeatAt:row.last_heartbeat,queued:row.queued,observedGaps:row.gaps,received:row.received,duplicates:row.duplicates,coverage:row.gaps?'gap_detected':'since_connection_only',historyComplete:false,mediaContentAvailable:false,aiResponses:false,notionSync:false};
  }
  return{enabled,receive,status};
 }

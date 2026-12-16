@@ -179,3 +179,11 @@ test('conflito isolado preserva a fila e permite entrega de outra mensagem',asyn
  assert.deepEqual(received,['next']);
  assert.equal(collector.state().queued,1);
 });
+test('diagnóstico separa falta de sinal, sessão desconectada e fila sem expor identificadores',()=>{
+ const f=fixture(),now=Date.now();
+ assert.equal(f.pilot.status().devices[0].state,'never');
+ send(f.pilot,{event:'heartbeat',connected:false,at:now,queued:3,gaps:2});
+ assert.deepEqual(f.pilot.status(now).devices,[{state:'disconnected',signal:now,queued:3,gaps:2}]);
+ assert.equal(f.pilot.status(now+91000).devices[0].state,'stale');
+ f.db.close();
+});

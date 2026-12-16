@@ -754,7 +754,18 @@ export function createCentral(config = process.env, transport = fetch, options =
 
 if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
   const central=createCentral();
+  let previousHealth='';
+  function reportGroupHealth(){
+    const {enabled,devices,allGroups,lastEventAt,received,duplicates}=central.groupPilot.status();
+    const key=JSON.stringify(devices?.map(d=>[d.state,d.queued>0])??'disabled');
+    if(key===previousHealth)return;
+    previousHealth=key;
+    console.info('group-health',JSON.stringify({enabled,devices,allGroups,lastEventAt,received,duplicates}));
+  }
+  reportGroupHealth();
+  setInterval(reportGroupHealth,60000).unref();
   const port=Number(process.env.PORT||3000),host=process.env.HOST||'127.0.0.1';
   central.server.listen(port,host,()=>console.log(`Central de atendimento iniciada na porta ${port}; modo ${process.env.WHATSAPP_MODE==='live'?'real':'demonstração'}.`));
   for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>central.close().then(()=>process.exit(0)));
 }
+

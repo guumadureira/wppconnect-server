@@ -52,7 +52,12 @@ async function reload(selectId){
   const data=await api('/api/groups');
   if(request!==listRequest)return;
   const p=data.pilot;
-  el('collector').textContent=!p?.enabled?'Coleta contínua desligada. Apenas importação manual.':(p.online?'Coletor conectado. ':'Coletor desconectado ou sem sinal recente. ')+'Fila: '+p.queued+'. Lacunas observadas: '+p.observedGaps+'. Último sinal: '+(p.lastHeartbeatAt?fmt(p.lastHeartbeatAt):'nenhum')+'. Cobertura apenas desde a conexão; histórico integral não comprovado.';
+  const labels={online:'WhatsApp conectado',never:'nenhum sinal recebido',stale:'sem sinal recente, confira o processo local',disconnected:'WhatsApp desconectado, confira os dispositivos vinculados'};
+  const devices=p?.devices?.map((d,i)=>
+    (i?'Notebook':'Principal')+' — '+labels[d.state]+(d.signal?' em '+fmt(d.signal):'')+'. Fila no último sinal: '+d.queued+'. Lacunas: '+d.gaps+'.'
+  ).join(' ');
+  el('collector').textContent=!p?.enabled?'Coleta contínua desligada. Apenas importação manual.':
+    (devices||'Aguardando diagnóstico.')+' Último evento recebido (inclui duplicados): '+(p.lastEventAt?fmt(p.lastEventAt):'nenhum')+'. '+(p.allGroups?'Todos os grupos com mensagens novas.':'Somente grupos selecionados.');
   const options=JSON.stringify(data.groups);
   const id=selectId ?? groupSelect.value;
   if(options!==groupOptions){
@@ -138,3 +143,4 @@ setInterval(()=>{
 },30000);
 })();
 </script></body></html>
+
