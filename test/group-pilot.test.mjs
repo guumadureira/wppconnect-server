@@ -192,3 +192,33 @@ test('consulta travada expira e nova leitura funciona',async()=>{
  await assert.rejects(probeCollector(()=>new Promise(()=>{}),10),/timeout/);
  assert.equal(await probeCollector(()=>Promise.resolve('CONNECTED')),'CONNECTED');
 });
+test('rejeição tem espera persistente, entrega posterior e remoção após confirmação',async t=>{
+ const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+ const options={session,key,allGroups:true,target:'https://example.org/webhooks/group-pilot'};
+ const calls=[];
+ const transport=async(url,{body})=>{
+  const {message:m}=JSON.parse(body);
+  if(m)calls.push(m.id);
+  if(m&&calls.length===1)return new Response(null,{status:409});
+  return Response.json({accepted:true});
+ };
+ let c=createGroupCollector(db,options,transport);
+ c.accept(message({id:'a'}));await c.flush();
+ assert.equal(c.state().deferred,1);
+ c=createGroupCollector(db,options,transport);
+ c.accept(message({id:'b'}));await c.flush();
+ assert.deepEqual(calls,['a','b']);assert.equal(c.state().queued,1);
+ db.exec('UPDATE group_retry SET due=0');
+ await c.flush();
+ assert.deepEqual(calls,['a','b','a']);assert.equal(c.state().queued,0);
+ assert.equal(db.prepare('SELECT count(*) n FROM group_retry').get().n,0);
+});
+test('falha depois do sinal não exibe falsa confirmação nem descarta a mensagem',async t=>{
+ const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+ const c=createGroupCollector(db,{session,key,allGroups:true,target:'https://example.org/webhooks/group-pilot'},async(url,{body})=>{
+  if(JSON.parse(body).message)throw Error('conteúdo privado');
+  return Response.json({accepted:true});
+ });
+ c.accept(message());await c.flush();
+ assert.equal(c.state().queued,1);assert.equal(c.state().delivery,'falha de comunicação ou fila local');
+});

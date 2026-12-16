@@ -167,8 +167,9 @@ export function createGroupCollector(db,{session,bindings,key,target,allGroups=f
  const allowed=allGroups?{has:jid=>typeof jid==='string'&&jidPattern.test(jid)}:pilotBindings(bindings);
  db.exec(`CREATE TABLE IF NOT EXISTS group_collector_outbox(id TEXT PRIMARY KEY,payload TEXT NOT NULL,created INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS group_collector_state(id INTEGER PRIMARY KEY CHECK(id=1),gaps INTEGER NOT NULL DEFAULT 0);INSERT OR IGNORE INTO group_collector_state(id) VALUES(1);`);
  const get=(s,...p)=>db.prepare(s).get(...p),run=(s,...p)=>db.prepare(s).run(...p);
+ db.exec('CREATE TABLE IF NOT EXISTS group_retry(id TEXT PRIMARY KEY REFERENCES group_collector_outbox(id) ON DELETE CASCADE, attempts INTEGER NOT NULL, due INTEGER NOT NULL)');
  let connected=false,busy=false,closed=false,delivery='aguardando';
- const state=()=>({queued:get('SELECT COUNT(*) AS n FROM group_collector_outbox').n,gaps:get('SELECT gaps FROM group_collector_state WHERE id=1').gaps,connected,delivery});
+ const state=()=>({deferred:get('SELECT COUNT(*) n FROM group_retry WHERE due>?',Date.now()).n,queued:get('SELECT COUNT(*) AS n FROM group_collector_outbox').n,gaps:get('SELECT gaps FROM group_collector_state WHERE id=1').gaps,connected,delivery});
  function accept(raw){
   if(closed)return false;
   const m=groupMessage(raw,allowed);
@@ -199,7 +200,12 @@ export function createGroupCollector(db,{session,bindings,key,target,allGroups=f
   const response=await transport(endpoint.href,{method:'POST',headers:{'content-type':'application/json',...signPilot(payload,key)},body:payload,redirect:'error',signal:AbortSignal.timeout(10000)});
   if(!response.ok)delivery='HTTP '+response.status;
   if(!response.ok)return !details&&[400,403,409,413,422,507].includes(response.status)?'rejected':false;
-  try{const result=await response.json();return result.accepted===true&&(details?result:true);}catch{return false;}
+  try{
+   const result=await response.json();
+   if(result.accepted===true)return details?result:true;
+  }catch{/* Never print response contents. */}
+  delivery='sem confirmação';
+  return false;
  }
  async function flush(){
   if(busy)return;busy=true;
@@ -209,18 +215,23 @@ export function createGroupCollector(db,{session,bindings,key,target,allGroups=f
    const reply=await post(heartbeat);
    if(reply!==true)return;
    delivery='conectada';
-   const rows=db.prepare('SELECT * FROM group_collector_outbox ORDER BY created,rowid LIMIT 20').all();
+   const started=Date.now();
+   const rows=db.prepare(`SELECT q.*,COALESCE(r.attempts,0) attempts FROM group_collector_outbox q
+    LEFT JOIN group_retry r ON q.id=r.id WHERE r.due IS NULL OR r.due<=?
+    ORDER BY COALESCE(r.due,q.created),q.rowid LIMIT 20`).all(started);
    for(const row of rows){
+    if(Date.now()-started>=15000)break;
     const outcome=await post(row.payload);
     if(!outcome)break;
     if(outcome==='rejected'){
-     // Preserve rejected events for retry without blocking other groups.
-     run('UPDATE group_collector_outbox SET created=MAX(?,(SELECT MAX(created)+1 FROM group_collector_outbox)) WHERE id=?',Date.now(),row.id);
+     // Retry only this event after 1, 2, 4, 8, then 15 minutes.
+     const delay=Math.min(900000,60000*2**Math.min(4,row.attempts));
+     run('INSERT OR REPLACE INTO group_retry(id,attempts,due) VALUES(?,?,?)',row.id,row.attempts+1,Date.now()+delay);
      continue;
     }
     run('DELETE FROM group_collector_outbox WHERE id=?',row.id);
    }
-  }catch{/* The durable queue remains; never log private messages or errors. */}finally{busy=false;}
+  }catch{delivery='falha de comunicação ou fila local';}finally{busy=false;}
  }
  async function syncTitles(lookup){
   if(!allGroups||!connected||closed)return;

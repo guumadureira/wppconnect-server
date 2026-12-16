@@ -96,7 +96,7 @@ try{
    if(collector.state().connected)rmSync(qrFile,{force:true});
    await collector.flush();
    const health=collector.state();
-   console.info(new Date().toLocaleTimeString(),health.connected?'WhatsApp conectado':'WhatsApp sem sinal','Fila',health.queued,'Lacunas',health.gaps,'Central',health.delivery);
+   console.info(new Date().toLocaleTimeString(),health.connected?'WhatsApp conectado':'WhatsApp sem sinal','Fila',health.queued,'Aguardando nova tentativa',health.deferred,'Lacunas',health.gaps,'Central',health.delivery);
    try{
     await collector.syncTitles(ids=>probeCollector(()=>client.page.evaluate(async pending=>{
      const wanted=new Set(pending);
