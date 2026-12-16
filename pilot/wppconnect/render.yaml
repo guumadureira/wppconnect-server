@@ -1,0 +1,26 @@
+services:
+  - type: worker
+    name: domum-grupos
+    runtime: docker
+    dockerfilePath: ./pilot/wppconnect/Dockerfile
+    dockerContext: .
+    plan: starter
+    numInstances: 1
+    autoDeployTrigger: off
+    disk:
+      name: sessao-grupos
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: GROUP_COLLECTOR_ENABLED
+        value: "true"
+      - key: GROUP_PILOT_TARGET
+        value: https://central-atendimento-znn0.onrender.com/webhooks/group-pilot
+      - key: GROUP_PILOT_ALL_GROUPS
+        value: "true"
+      - key: GROUP_PILOT_SESSION
+        sync: false
+      - key: GROUP_PILOT_EXPECTED_ACCOUNT
+        sync: false
+      - key: GROUP_PILOT_KEY
+        sync: false
