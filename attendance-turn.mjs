@@ -19,15 +19,20 @@ export function attendanceTurn(history,lastReply,now=Date.now()){
 
 export function removeRepeatedGreeting(reply,turn){
   const original=reply.trim();
-  if(turn.greetingAllowed)return original;
+  if(turn.greetingAllowed&&!turn.previousReply)return original;
   // Remove only a standalone salutation prefix, keeping the substantive answer.
   // Do not rewrite quoted text, salutations within a sentence, or a bare greeting.
   const prefix=/^(?:olá|ola|oi|bom dia|boa tarde|boa noite)(?:[ \t]*[,.!?:;—–-]+\s*|[ \t]*\r?\n\s*|$)/iu;
   let text=original;
-  for(let i=0;i<3;i++){
+  for(let i=0;!turn.greetingAllowed&&i<3;i++){
     const next=text.replace(prefix,'').trimStart();
     if(next===text||!next)break;
     text=next;
   }
+  const generic=/(?:^|(?<=[.!?\n])\s*)(?:em que|no que|como) (?:posso|podemos) (?:(?:te|lhe|vos) )?ajudar(?: você| hoje| por aqui)?\s*[?!.]*$/iu;
+  if([...(turn.recentReplies||[]),turn.previousReply?.text||''].some(s=>generic.test(s.trim()))){
+    text=text.replace(generic,'').trim();
+  }
   return text;
 }
+

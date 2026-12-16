@@ -150,8 +150,9 @@ export function groupMessage(message,allowed,now=Date.now()){
  const label=!message.fromMe&&(!senderId||senderId===author)&&[sender?.name,sender?.pushname,message.notifyName]
    .find(v=>typeof v==='string'&&v.trim()&&v.length<=100&&!/[\x00-\x1f@\u202a-\u202e\u2066-\u2069]/i.test(v)&&/\p{L}/u.test(v));
  const body=kind==='text'?message.body:'['+kind+' — conteudo nao coletado no piloto]';
- if(!validText(message.id,512)||!validText(author,160)||!validText(body,8000)||!Number.isSafeInteger(created)||created<946684800000||created>now+300000)return null;
- return{jid,id:message.id,author,...(label?{authorName:label.trim()}:{}),body,kind,created,fromMe:message.fromMe===true};
+ const id=typeof message.id==='string'?message.id:message.id?._serialized;
+ if(!validText(id,512)||!validText(author,160)||!validText(body,8000)||!Number.isSafeInteger(created)||created<946684800000||created>now+300000)return null;
+ return{jid,id,author,...(label?{authorName:label.trim()}:{}),body,kind,created,fromMe:message.fromMe===true};
 }
 
 /** Durable local outbox: retry the same event, stop collecting on capacity gap. */
@@ -183,26 +184,32 @@ export function createGroupCollector(db,{session,bindings,key,target,allGroups=f
    delete m.groupName;
    delete m.authorName;
    if(JSON.stringify(event)!==JSON.stringify({session,event:'message',message:m})){
-    run('UPDATE group_collector_state SET gaps=gaps+1 WHERE id=1');closed=true;
+    run('UPDATE group_collector_state SET gaps=gaps+1 WHERE id=1');
    }
    return false;
   }
-  if(state().queued>=1000){run('UPDATE group_collector_state SET gaps=gaps+1 WHERE id=1');closed=true;return false;}
+  if(state().queued>=1000){run('UPDATE group_collector_state SET gaps=gaps+1 WHERE id=1');return false;}
   run('INSERT INTO group_collector_outbox VALUES(?,?,?)',id,payload,Date.now());return true;
  }
  async function post(payload,details=false){
   const response=await transport(endpoint.href,{method:'POST',headers:{'content-type':'application/json',...signPilot(payload,key)},body:payload,redirect:'error',signal:AbortSignal.timeout(10000)});
-  if(!response.ok)return false;
+  if(!response.ok)return !details&&[400,409,413,422].includes(response.status)?'rejected':false;
   try{const result=await response.json();return result.accepted===true&&(details?result:true);}catch{return false;}
  }
  async function flush(){
   if(busy)return;busy=true;
   try{
    const heartbeat=JSON.stringify({session,event:'heartbeat',connected,at:Date.now(),queued:state().queued,gaps:state().gaps});
-   if(!await post(heartbeat))return;
-   for(let i=0;i<20;i++){
-    const row=get('SELECT * FROM group_collector_outbox ORDER BY created,rowid LIMIT 1');if(!row)break;
-    if(!await post(row.payload))break;
+   if(await post(heartbeat)!==true)return;
+   const rows=db.prepare('SELECT * FROM group_collector_outbox ORDER BY created,rowid LIMIT 20').all();
+   for(const row of rows){
+    const outcome=await post(row.payload);
+    if(!outcome)break;
+    if(outcome==='rejected'){
+     // Preserve rejected events for retry without blocking other groups.
+     run('UPDATE group_collector_outbox SET created=MAX(?,(SELECT MAX(created)+1 FROM group_collector_outbox)) WHERE id=?',Date.now(),row.id);
+     continue;
+    }
     run('DELETE FROM group_collector_outbox WHERE id=?',row.id);
    }
   }catch{/* The durable queue remains; never log private messages or errors. */}finally{busy=false;}
@@ -220,3 +227,4 @@ export function createGroupCollector(db,{session,bindings,key,target,allGroups=f
  }
  return{accept,flush,syncTitles,state,setConnected:value=>{connected=value===true;},stop:()=>{closed=true;connected=false;}};
 }
+

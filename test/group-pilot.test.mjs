@@ -162,3 +162,20 @@ test('automatic groups recover missing titles without importing inactive groups'
  assert.equal(history.list()[0].message_count,2);
  db.close();
 });
+
+test('conflito isolado preserva a fila e permite entrega de outra mensagem',async t=>{
+ const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+ const received=[];
+ const collector=createGroupCollector(db,{session,key,allGroups:true,target:'https://example.org/webhooks/group-pilot'},async(url,{body})=>{
+  const event=JSON.parse(body);
+  if(event.message?.id==='old')return new Response(null,{status:409});
+  if(event.message)received.push(event.message.id);
+  return Response.json({accepted:true});
+ });
+ assert.ok(collector.accept(message({id:{_serialized:'old'}})));
+ assert.equal(collector.accept(message({id:'old',body:'alterada'})),false);
+ assert.ok(collector.accept(message({id:'next'})));
+ await collector.flush();
+ assert.deepEqual(received,['next']);
+ assert.equal(collector.state().queued,1);
+});

@@ -271,7 +271,14 @@ test('saída inválida ou recusa do modelo fica para pessoa, sem enviar ao clien
 });
 test('handoff do modelo registra pendências e uma resposta de transporte incerto nunca é reenviada',async t=>{
   const f=fixture(t,{},async url=>url.includes('openai.com')?Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({...output,handoff:true,reason:'Orçamento depende de conferência da equipe.'})}]}]}):undefined);
-  const c=f.incoming();await f.app.ai.process();assert.equal(f.calls.length,2);assert.equal(f.app.customerContext.view(c.id).mode,'human');assert.equal(f.app.customerContext.view(c.id).requests[0].status,'Aguardando equipe');
+  const c=f.incoming();await f.app.ai.process();
+  assert.equal(f.calls.length,1);
+  assert.equal(f.app.db.prepare("SELECT count(*) n FROM messages WHERE direction='out'").get().n,0);
+  f.app.ai.pause(c.id);
+  f.incoming('Alguma novidade?');await f.app.ai.process();
+  assert.equal(f.calls.length,1);
+  assert.equal(f.app.ai.status().handoffs.length,1);
+  assert.equal(f.app.customerContext.view(c.id).mode,'human');assert.equal(f.app.customerContext.view(c.id).requests[0].status,'Aguardando equipe');
   const g=fixture(t,{},async url=>{if(url.includes('graph.facebook.com'))throw Error('private transport details');});g.incoming();await g.app.ai.process();await g.app.ai.process();assert.equal(g.calls.length,2);assert.equal(g.app.db.prepare("SELECT status FROM messages WHERE direction='out'").get().status,'unknown');assert.equal(g.app.ai.status().handoffs.length,1);
 });
 test('reinício preserva consumo reservado e põe execuções incertas sob conferência humana',async()=>{
@@ -330,7 +337,7 @@ test('jornada do novo contato cria cadastro com origem conferida e vincula docum
   f.incoming('',phone,{type:'document',document:{id:'fake-document-id',filename:'cadastro-imobiliario.pdf',mime_type:'application/pdf'}});await f.app.ai.process();await f.app.customerContext.processQueue(true);
   ctx=f.app.customerContext.view(c.id);assert.equal(ctx.mode,'human');assert.equal(f.clientPosts,1);assert.ok(ctx.requests.some(r=>r.status==='Aguardando equipe'));
   const file=f.rows[f.history].find(p=>p.children?.length);assert.ok(file);const paragraph=JSON.stringify(file.children);assert.match(paragraph,/api\/media\//);assert.match(paragraph,/ainda não validado/);assert.ok(!paragraph.includes('fake-notion-token'));
-  assert.equal(f.app.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE direction='out' AND agent_name='Domum · IA'").get().n,3);
+  assert.equal(f.app.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE direction='out' AND agent_name='Domum · IA'").get().n,2);
 });
 
 test('nome inventado, contato comercial e cadastro divergente não criam cliente automaticamente',async t=>{
@@ -638,3 +645,4 @@ test('desligar retomada ou invalidar o intervalo bloqueia prazos persistidos de 
     assert.equal(f.app.db.prepare("SELECT COUNT(*) AS n FROM ai_jobs WHERE state='pending'").get().n,0);
   }
 });
+

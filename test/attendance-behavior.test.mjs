@@ -8,7 +8,7 @@ test('atendimento se apresenta como integrante da Domum sem prometer encaminhame
   assert.match(attendanceInstructions,/Não diga ao contato/);
   const demo=simulateAttendance('Preciso falar com o Gustavo');
   assert.equal(demo.handoff,true);
-  assert.equal(demo.reply,'Vamos verificar sua solicitação.');
+  assert.equal(demo.reply,'');
 });
 test('atendimento reconhece linguagem leiga e perguntas adaptativas',()=>{
   assert.match(attendanceInstructions,/Muitos contatos não sabem nomes técnicos/);
@@ -30,3 +30,4 @@ test('falhas e correções não alteram regras globais sem revisão',()=>{
   assert.match(attendanceInstructions,/não pode editar suas próprias instruções/);
   assert.match(attendanceInstructions,/não crie uma certeza só porque apareceu repetida/);
 });
+

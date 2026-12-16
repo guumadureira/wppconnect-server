@@ -24,3 +24,10 @@ test('remove apenas saudação redundante e preserva pergunta, orientação ou p
   for(const text of ['Combinado!','Bom dia!','O cliente disse “bom dia”.','Bom dia seria um nome de arquivo.','“Bom dia!” é a mensagem que recebi.'])assert.equal(removeRepeatedGreeting(text,turn),text);
   assert.equal(removeRepeatedGreeting('Bom dia! Como posso ajudar?',{greetingAllowed:true}),'Bom dia! Como posso ajudar?');
 });
+
+test('não repete a abertura após apresentação e preserva perguntas de escopo',()=>{
+  const turn={greetingAllowed:false,recentReplies:['Bom dia! Em que posso ajudar?']};
+  assert.equal(removeRepeatedGreeting('Como podemos te ajudar?',turn),'');
+  assert.equal(removeRepeatedGreeting('Tudo bem! Como posso ajudar?',turn),'Tudo bem!');
+  assert.equal(removeRepeatedGreeting('Em qual cidade fica a obra?',turn),'Em qual cidade fica a obra?');
+});

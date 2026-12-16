@@ -66,7 +66,7 @@ export function createAIAttendance(db,config,transport,context,{ready=false,debo
     const messageAt=Number(at);
     const eventAt=Number.isFinite(messageAt)&&messageAt>0?Math.min(messageAt,Date.now()):Date.now();
     const resumeAfter=timedEcho?Math.max(Number(previous.resume_after)||0,eventAt+autoResumeMs):null;
-    const handoff=businessEcho?previous.handoff:reason;
+    const handoff=businessEcho?previous.handoff:(reason||previous.handoff);
     run('UPDATE ai_control SET epoch=epoch+1,handoff=?,resume_after=?,resume_owner_id=? WHERE conversation_id=?',handoff,resumeAfter,timedEcho?owner:null,id);
     run("UPDATE ai_jobs SET state='cancelled',updated=? WHERE conversation_id=? AND state='pending'",Date.now(),id);
     run("UPDATE conversation_context SET mode='human',version=version+1,updated=? WHERE conversation_id=? AND mode<>'human'",Date.now(),id);
@@ -82,6 +82,7 @@ export function createAIAttendance(db,config,transport,context,{ready=false,debo
     if(isDirectionContact(conversation.phone)){pause(conversation.id,'Contato interno da direção: atendimento automático a clientes desativado.');return;}
     if(!enabled()||!allowed(conversation.phone))return;
     const c=context.view(conversation.id),previous=ensure(conversation.id);
+    if(previous.handoff)return;
     if(c.mode!=='assisted'&&!fresh&&previous.resume_after){
       // A human request during the cooldown is permanent until an operator releases it.
       if(humanRequest(message.body)){pause(conversation.id,'Contato solicitou atendimento humano.');return;}
@@ -222,11 +223,11 @@ export function createAIAttendance(db,config,transport,context,{ready=false,debo
       if(Number.isSafeInteger(data.usage?.input_tokens)&&Number.isSafeInteger(data.usage?.output_tokens)&&data.usage.input_tokens>=0&&data.usage.output_tokens>=0)run('UPDATE ai_jobs SET cost_usd=? WHERE id=?',data.usage.input_tokens*INPUT_USD+data.usage.output_tokens*OUTPUT_USD,job.id);
       if(data.status!=='completed')throw Error('Incomplete output');
       const result=validated(JSON.parse((data.output||[]).filter(o=>o.type==='message').flatMap(o=>o.content||[]).filter(c=>c.type==='output_text').map(c=>c.text).join('')));
-      result.reply=removeRepeatedGreeting(result.reply,turn);
+      result.reply=result.handoff?'':removeRepeatedGreeting(result.reply,turn);
       supplierEvidence(result,history);
       run('UPDATE ai_jobs SET result=? WHERE id=?',JSON.stringify(result),job.id);
       if(!valid(job)){run("UPDATE ai_jobs SET state='cancelled',updated=? WHERE id=?",Date.now(),job.id);return;}
-      if(!ctx.client_id&&String(config.AI_AUTO_REGISTER)==='true'){
+      if(!result.handoff&&!ctx.client_id&&String(config.AI_AUTO_REGISTER)==='true'){
         const intake=registrationEvidence(result,history);
         if(intake){ctx=await context.registerFromAI(conversation,intake,()=>valid(job));job.contextVersion=ctx.version;run('UPDATE ai_jobs SET result=? WHERE id=?',JSON.stringify({...result,registration:{clientName:ctx.client_name,linked:true}}),job.id);}
       }
@@ -271,7 +272,8 @@ export function createAIAttendance(db,config,transport,context,{ready=false,debo
 // A deterministic walkthrough, not a model call or an assessment of model quality.
 export function simulateAttendance(message){
   if(typeof message!=='string'||!message.trim()||message.length>2000)fail(400,'Escreva uma mensagem de teste com até 2000 caracteres.');
-  if(/(?:pessoa|humano|gustavo|atendente)|reclama|urgente/i.test(message))return{simulation:true,reply:'Vamos verificar sua solicitação.',handoff:true,reason:'Solicitação de atendimento humano ou prioridade.'};
+  if(/(?:pessoa|humano|gustavo|atendente)|reclama|urgente/i.test(message))return{simulation:true,reply:'',handoff:true,reason:'Solicitação de atendimento humano ou prioridade.'};
   if(/fornece|vend[ao]|parceria|comercial/i.test(message))return{simulation:true,reply:'Obrigado pela oferta. No momento não precisamos, mas podemos conversar se surgir uma necessidade.',handoff:false,kind:'comercial'};
   return{simulation:true,reply:/maring|sarandi|paiçandu/i.test(message)?'Olá! Qual serviço você precisa para esse imóvel?':'Olá! Em qual município fica o imóvel?',handoff:false,kind:'atendimento'};
 }
+

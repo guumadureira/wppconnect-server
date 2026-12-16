@@ -92,8 +92,9 @@ test('a IA somente registra decisao explicita e nao avisa diretor ou cliente sem
   assert.equal(row.category,'tecnica');assert.equal(row.origin,'ia');assert.equal(row.status,'pending');
   assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM direction_decision_audit').get().n,0);
   assert.equal(app.customerContext.view(row.conversation_id).mode,'human');
-  assert.equal(calls.filter(x=>x.includes('graph.facebook.com')).length,1);
+  assert.equal(calls.filter(x=>x.includes('graph.facebook.com')).length,0);
   assert.equal(calls.filter(x=>x.includes('api.openai.com')).length,1);
   await app.ai.process();
   assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM direction_decisions').get().n,1);
 });
+
