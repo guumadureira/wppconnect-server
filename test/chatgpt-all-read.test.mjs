@@ -96,6 +96,66 @@ test('leitura completa de anexos mantém vínculo entre URI, mensagem e conversa
   assert.ok((await f.rpc('resources/read',{uri:wrong})).error);
 });
 
+test('download OAuth entrega bytes em recurso MCP, SHA-256 e metadados sem base64 no texto',async t=>{
+  const f=await fixture(t),id=f.ids[0].id,other=f.ids[1].id;
+  const message=f.app.db.prepare('SELECT id FROM messages WHERE conversation_id=? LIMIT 1').get(id);
+  const bytes=Buffer.from('%PDF-1.4 original fictício'),file=f.app.media.store('document','application/pdf','documento.pdf',bytes);
+  f.app.media.link(message.id,file.id);
+  const uri=(await f.tool('listar_arquivos_recebidos',{conversaId:id})).structuredContent.arquivos[0].uri;
+  const discovered=(await f.rpc('tools/list')).result.tools.find(x=>x.name==='baixar_arquivo_recebido');
+  assert.equal(discovered.annotations.readOnlyHint,true);
+  assert.deepEqual(discovered.securitySchemes,[{type:'oauth2',scopes:['central:read']}]);
+  assert.ok(discovered.outputSchema);
+  const result=await f.tool('baixar_arquivo_recebido',{uri});
+  assert.equal(result.isError,undefined);
+  assert.equal(result.structuredContent.nome,'documento.pdf');
+  assert.equal(result.structuredContent.arquivoId,file.id);
+  assert.equal(result.structuredContent.mensagemId,message.id);
+  assert.equal(result.structuredContent.conversaId,id);
+  assert.equal(result.structuredContent.tamanho,bytes.length);
+  assert.equal(result.structuredContent.sha256,createHash('sha256').update(bytes).digest('hex'));
+  assert.deepEqual(result.content[1],{type:'resource',resource:{uri,mimeType:'application/pdf',blob:bytes.toString('base64')}});
+  assert.doesNotMatch(result.content[0].text,new RegExp(bytes.toString('base64')));
+  assert.equal(result.structuredContent.blob,undefined);
+  assert.equal((await f.tool('visualizar_imagem_recebida',{uri})).isError,true);
+  assert.equal((await f.tool('baixar_arquivo_recebido',{uri:uri.replace(id,other)})).isError,true);
+  assert.equal((await f.tool('baixar_arquivo_recebido',{uri:uri.replace(message.id,randomUUID())})).isError,true);
+  assert.equal((await f.tool('baixar_arquivo_recebido',{uri:'https://example.invalid/'+file.id})).isError,true);
+  assert.equal((await f.tool('baixar_arquivo_recebido',{uri,url:'https://example.invalid'})).isError,true);
+  assert.equal((await f.legacy('baixar_arquivo_recebido',{uri})).result.isError,true);
+  assert.equal((await f.legacy('visualizar_imagem_recebida',{uri})).result.isError,true);
+  f.app.db.prepare("UPDATE media SET state='pending' WHERE id=?").run(file.id);
+  assert.equal((await f.tool('baixar_arquivo_recebido',{uri})).isError,true);
+  f.app.db.prepare("UPDATE media SET state='ready',byte_size=20000001 WHERE id=?").run(file.id);
+  assert.equal((await f.tool('baixar_arquivo_recebido',{uri})).isError,true);
+  f.app.db.prepare('UPDATE media SET byte_size=? WHERE id=?').run(bytes.length+1,file.id);
+  assert.equal((await f.tool('baixar_arquivo_recebido',{uri})).isError,true);
+  f.app.db.prepare('UPDATE media SET byte_size=? WHERE id=?').run(bytes.length,file.id);
+  f.app.db.prepare("UPDATE messages SET direction='out' WHERE id=?").run(message.id);
+  assert.equal((await f.tool('baixar_arquivo_recebido',{uri})).isError,true);
+  f.app.db.prepare("UPDATE messages SET direction='in' WHERE id=?").run(message.id);
+  assert.equal(f.app.db.prepare('SELECT COUNT(*) AS n FROM message_media').get().n,1);
+  assert.equal(f.app.db.prepare('SELECT COUNT(*) AS n FROM integration_drafts').get().n,0);
+  assert.equal(f.calls.length,1);
+});
+
+test('visualização OAuth usa conteúdo de imagem nativo sem alterar os bytes do original',async t=>{
+  const f=await fixture(t),id=f.ids[0].id;
+  const message=f.app.db.prepare('SELECT id FROM messages WHERE conversation_id=? LIMIT 1').get(id);
+  const bytes=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR24AAAAASUVORK5CYII=','base64');
+  const file=f.app.media.store('image','image/png','foto.png',bytes);f.app.media.link(message.id,file.id);
+  const uri=(await f.tool('listar_arquivos_recebidos',{conversaId:id})).structuredContent.arquivos[0].uri;
+  const result=await f.tool('visualizar_imagem_recebida',{uri});
+  assert.equal(result.structuredContent.recurso,'imagem_mcp');
+  assert.equal(result.structuredContent.sha256,createHash('sha256').update(bytes).digest('hex'));
+  assert.deepEqual(result.content[1],{type:'image',mimeType:'image/png',data:bytes.toString('base64')});
+  const downloaded=await f.tool('baixar_arquivo_recebido',{uri});
+  assert.equal(downloaded.structuredContent.recurso,'recurso_mcp_embutido');
+  assert.deepEqual(Buffer.from(downloaded.content[1].resource.blob,'base64'),bytes);
+  assert.deepEqual(Buffer.from(f.app.media.content(file.id).data),bytes);
+  assert.equal(f.calls.length,1);
+});
+
 test('seleção por ID é explícita e todas as operações mutáveis continuam bloqueadas',async t=>{
   const f=await fixture(t),id=f.ids[0].id;
   assert.equal((await f.tool('consultar_conversa',{})).isError,true);
@@ -107,7 +167,7 @@ test('seleção por ID é explícita e todas as operações mutáveis continuam 
   assert.equal((await f.tool('consultar_conversa',{conversaId:aliasId})).structuredContent.conversaId,aliasId);
   assert.equal((await f.tool('consultar_conversa',{conversaId:id})).structuredContent.conversaId,id);
   const discovered=(await f.rpc('tools/list')).result.tools;
-  assert.equal(discovered.length,7);assert.ok(discovered.every(t=>t.annotations.readOnlyHint));
+  assert.equal(discovered.length,9);assert.ok(discovered.every(t=>t.annotations.readOnlyHint));
   for(const [name,args] of [['preparar_envio',{telefone:f.ids[0].phone,texto:'Não enviar',requestId:randomUUID()}],
     ['confirmar_envio',{envioId:randomUUID(),resumoCriptografico:'test',autorizadoPeloUsuario:true}],
     ['atualizar_contexto_notion',{telefone:f.ids[0].phone}],['consultar_envio',{envioId:randomUUID()}]]){

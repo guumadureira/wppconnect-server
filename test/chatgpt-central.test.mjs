@@ -96,6 +96,13 @@ test('ChatGPT OAuth reads authorized conversation but never bypasses legacy MCP 
   const resource='central://conversations/'+foreign.id+'/messages/'+foreignMessage.id+'/attachments/'+foreignFile.id;
   const resourceRead=await rpc('resources/read',{uri:resource});
   assert.ok((await resourceRead.json()).error,'Anexo de conversa fora do escopo OAuth foi rejeitado');
+  for(const name of ['baixar_arquivo_recebido','visualizar_imagem_recebida']){
+    assert.ok(tools.some(t=>t.name===name));
+    const forbidden=await rpc('tools/call',{name,arguments:{uri:resource}});
+    assert.equal((await forbidden.json()).result.isError,true,name);
+  }
+  const unauthenticated=await post('/mcp/chatgpt',{jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'baixar_arquivo_recebido',arguments:{uri:resource}}},{accept:'application/json'});
+  assert.equal(unauthenticated.status,401);
   const write=await rpc('tools/call',{name:'preparar_envio',arguments:{telefone:phone,
     texto:'Não enviar',requestId:randomUUID()}});
   assert.equal((await write.json()).result.isError,true);
