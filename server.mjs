@@ -240,7 +240,7 @@ export function createCentral(config = process.env, transport = fetch, options =
       res.setHeader('content-security-policy',"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'");
       if(url.pathname==='/healthz' && req.method==='GET')return reply(200,{status:'ok',mode:live?'live':'demo',revision:/^[a-f0-9]{40}$/i.test(config.RENDER_GIT_COMMIT||'')?config.RENDER_GIT_COMMIT:null});
       // Dedicated service credential; never reuse or bypass browser-session authentication.
-      if(chatgptAuth.matches(url.pathname))return await chatgptAuth.handle(req,res,{url,readBody,forwardMcp:()=>centralMCP.handle(req,res,{origin,readBody,reply,externalReadOnly:true})});
+      if(chatgptAuth.matches(url.pathname))return await chatgptAuth.handle(req,res,{url,readBody,forwardMcp:(_req,_res,grant,recheckArchive)=>centralMCP.handle(req,res,{origin,readBody,reply,externalReadOnly:true,archiveGranted:grant.archive,recheckArchive})});
       if(url.pathname==='/webhooks/group-pilot'){
         if(req.method!=='POST')fail(405,'Use POST.');
         if(!groupPilot.enabled)fail(404,'Piloto nao habilitado.');

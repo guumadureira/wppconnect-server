@@ -49,5 +49,5 @@ export function createReceivedFiles(db,media,{authorize}){
     const content=visualize?{type:'image',mimeType:file.mime,data:bytes.toString('base64')}:{type:'resource',resource:{uri,mimeType:file.mime,blob:bytes.toString('base64')}};
     return{conversationId,content,metadata};
   }
-  return{list,read,exportTool};
+  return{list,read,exportTool,load};
 }

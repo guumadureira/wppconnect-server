@@ -1,4 +1,5 @@
 import {createHash,randomBytes,timingSafeEqual} from 'node:crypto';
+import {archivePolicy} from './sharepoint-archive.mjs';
 import {chatgptPolicy} from './chatgpt-policy.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -7,7 +8,7 @@ const random = () => randomBytes(32).toString('base64url');
 const safe = (a,b) => typeof a==='string'&&typeof b==='string'&&Buffer.byteLength(a)===Buffer.byteLength(b)&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
 const fail = (code,message) => {throw Object.assign(Error(message),{status:code});};
 const CLIENT = /^https:\/\/chatgpt\.com\/oauth\/(?:[A-Za-z0-9_-]{1,96}\/)?client\.json$/;
-const SCOPE = 'central:read';
+const SCOPE = 'central:read', ARCHIVE='central:archive';
 const MAX_FORM = 8192;
 // Chromium can apply form-action to redirects after POST. Permit only the exact
 // callback already validated against ChatGPT's CIMD, never the whole domain.
@@ -17,7 +18,9 @@ const html = text => `<!doctype html><html lang="pt-BR"><head><meta charset="utf
 
 /** An isolated OAuth 2.1 authorization layer. Does not authenticate legacy /mcp traffic. */
 export function createChatGPTAuth(db,config,authenticate,transport=fetch){
-  const policy=chatgptPolicy(config),origin=policy.origin;
+  const policy=chatgptPolicy(config),archive=archivePolicy(config),origin=policy.origin;
+  const canArchive=clientId=>archive.enabled&&clientId===archive.clientId;
+  const archivePrefix=()=> 'archive.'+archive.stamp+'.';
   const resource=origin+'/mcp/chatgpt';
   // Broader read access requires its own explicit flag; the pilot remains the default.
   const enabled=String(config.CHATGPT_OAUTH_ENABLED)==='true'&&policy.ready;
@@ -61,12 +64,12 @@ export function createChatGPTAuth(db,config,authenticate,transport=fetch){
     family TEXT NOT NULL,resource TEXT NOT NULL,expires INTEGER NOT NULL,
     used INTEGER NOT NULL DEFAULT 0,revoked INTEGER NOT NULL DEFAULT 0);`);
   const metadata={
-    protected:{resource,authorization_servers:[origin],scopes_supported:[SCOPE]},
+    protected:{resource,authorization_servers:[origin],scopes_supported:[SCOPE,...(archive.enabled?[ARCHIVE]:[])]},
     authorization:{issuer:origin,authorization_endpoint:origin+'/oauth/authorize',token_endpoint:origin+'/oauth/token',
       authorization_response_iss_parameter_supported:true,client_id_metadata_document_supported:true,
       response_types_supported:['code'],grant_types_supported:['authorization_code','refresh_token'],
       token_endpoint_auth_methods_supported:['none'],code_challenge_methods_supported:['S256'],
-      scopes_supported:[SCOPE,'offline_access']}
+      scopes_supported:[SCOPE,...(archive.enabled?[ARCHIVE]:[]),'offline_access']}
   };
   const matches=path=>['/.well-known/oauth-protected-resource','/.well-known/oauth-protected-resource/mcp/chatgpt',
       '/.well-known/oauth-authorization-server','/oauth/authorize','/oauth/approve','/oauth/token','/mcp/chatgpt'].includes(path);
@@ -94,34 +97,35 @@ export function createChatGPTAuth(db,config,authenticate,transport=fetch){
     if(policy.allContacts)binding.push('all_contacts_read_only');
     return account?.password?hash(JSON.stringify(binding)).slice(0,32):null;
   }
-  function familyIsCurrent(userId,family){
+  function familyIsCurrent(userId,family,clientId){
     const stamp=passwordStamp(userId);
-    return !!stamp&&typeof family==='string'&&family.endsWith('.'+stamp);
+    return !!stamp&&typeof family==='string'&&family.endsWith('.'+stamp)&&(!family.startsWith('archive.')||(canArchive(clientId)&&family.startsWith(archivePrefix())));
   }
   function transaction(work){
     db.exec('BEGIN IMMEDIATE');
     try{const result=work();db.exec('COMMIT');return result;}
     catch(error){db.exec('ROLLBACK');throw error;}
   }
-  function issue(userId,clientId,family=null,familyExpires=Date.now()+30*86400000){
+  function issue(userId,clientId,family=null,familyExpires=Date.now()+30*86400000,wantsArchive=false){
     const stamp=passwordStamp(userId);
     if(!stamp)fail(403,'Administrador sem autorização ativa.');
-    const familyId=family??(random()+'.'+stamp);
-    if(!familyIsCurrent(userId,familyId))fail(403,'Autorização de sessão desatualizada.');
+    const familyId=family??((wantsArchive?archivePrefix():'')+random()+'.'+stamp);
+    if(!familyIsCurrent(userId,familyId,clientId))fail(403,'Autorização de sessão desatualizada.');
     const access=random(),refresh=random(),now=Date.now();
     const accessExpires=Math.min(now+900000,familyExpires);
     run('INSERT INTO chatgpt_oauth_access VALUES(?,?,?,?,?,?)',hash(access),clientId,userId,familyId,resource,accessExpires);
     run('INSERT INTO chatgpt_oauth_refresh(token_hash,client_id,user_id,family,resource,expires) VALUES(?,?,?,?,?,?)',hash(refresh),clientId,userId,familyId,resource,familyExpires);
-    return{access_token:access,token_type:'Bearer',expires_in:Math.floor((accessExpires-now)/1000),refresh_token:refresh,scope:SCOPE};
+    return{access_token:access,token_type:'Bearer',expires_in:Math.floor((accessExpires-now)/1000),refresh_token:refresh,scope:SCOPE+(familyId.startsWith('archive.')?' '+ARCHIVE:'')};
   }
-  function validToken(supplied){
+  function tokenGrant(supplied){
     if(typeof supplied!=='string'||!/^Bearer [A-Za-z0-9_-]{40,256}$/.test(supplied))return false;
     const token=supplied.slice(7);
     const row=get('SELECT * FROM chatgpt_oauth_access WHERE token_hash=? AND expires>? AND resource=?',hash(token),Date.now(),resource);
-    if(!row||!familyIsCurrent(row.user_id,row.family))return false;
+    if(!row||!familyIsCurrent(row.user_id,row.family,row.client_id))return false;
     const revoked=get('SELECT 1 FROM chatgpt_oauth_refresh WHERE family=? AND revoked=1 LIMIT 1',row.family);
-    return !revoked;
+    return !revoked?{archive:row.family.startsWith('archive.')}:false;
   }
+  const validToken=supplied=>!!tokenGrant(supplied);
   function json(res,status,data){
     res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','pragma':'no-cache'});
     res.end(JSON.stringify(data));
@@ -194,8 +198,8 @@ export function createChatGPTAuth(db,config,authenticate,transport=fetch){
       return json(res,200,metadata.authorization);
     }
     if(path==='/mcp/chatgpt'){
-      if(!validToken(req.headers.authorization))return www(res);
-      return forwardMcp(req,res);
+      const grant=tokenGrant(req.headers.authorization);if(!grant)return www(res);
+      return forwardMcp(req,res,grant,()=>{if(!tokenGrant(req.headers.authorization)?.archive)fail(403,'Autorização de arquivo revogada.');});
     }
     if(path==='/oauth/authorize'){
       if(req.method!=='GET')fail(405,'Método não permitido.');
@@ -206,13 +210,13 @@ export function createChatGPTAuth(db,config,authenticate,transport=fetch){
           !/^[A-Za-z0-9_-]{43}$/.test(challenge)||!q.get('state')||q.get('state').length>512||
           q.get('resource')!==resource||!clientId||!redirect||!await validClient(clientId,redirect))fail(400,'Solicitação OAuth inválida.');
       const scopes=new Set(String(q.get('scope')||SCOPE).split(' ').filter(Boolean));
-      if(!scopes.has(SCOPE)||[...scopes].some(s=>![SCOPE,'offline_access'].includes(s)))fail(400,'Escopo OAuth não autorizado.');
+      if(!scopes.has(SCOPE)||[...scopes].some(s=>![SCOPE,'offline_access',...(canArchive(clientId)?[ARCHIVE]:[])].includes(s)))fail(400,'Escopo OAuth não autorizado.');
       cleanup();
       if(get('SELECT COUNT(*) AS n FROM chatgpt_oauth_pending').n>=64)fail(429,'Muitas autorizações pendentes. Aguarde.');
       const ticket=random();
-      run('INSERT INTO chatgpt_oauth_pending VALUES(?,?,?,?,?,?,?)',hash(ticket),clientId,redirect,challenge,q.get('state'),SCOPE,Date.now()+300000);
+      run('INSERT INTO chatgpt_oauth_pending VALUES(?,?,?,?,?,?,?)',hash(ticket),clientId,redirect,challenge,q.get('state'),scopes.has(ARCHIVE)?SCOPE+' '+ARCHIVE:SCOPE,Date.now()+300000);
       const scopeNotice=policy.allContacts?'de todas as conversas e contatos da Central':'das conversas previamente permitidas';
-      return htmlReply(res,200,`<h1>Conectar ChatGPT à Central Domum</h1><p>Autorize a consulta somente de leitura ${scopeNotice}. Nenhum envio de mensagem será habilitado.</p><form method="post" action="/oauth/approve"><input type="hidden" name="ticket" value="${ticket}"><label>E-mail do administrador<input type="email" name="email" autocomplete="username" required maxlength="160"></label><label>Senha da Central<input type="password" name="password" autocomplete="current-password" required maxlength="512"></label><button type="submit">Autorizar consulta</button></form>`,redirect);
+      return htmlReply(res,200,`<h1>Conectar ChatGPT à Central Domum</h1><p>Autorize a consulta somente de leitura ${scopeNotice}. Nenhum envio de mensagem será habilitado.</p>${scopes.has(ARCHIVE)?'<p>Permite criar cópias de arquivos somente nas pastas operacionais explicitamente liberadas. Não autoriza envio, exclusão ou sobrescrita.</p>':''}<form method="post" action="/oauth/approve"><input type="hidden" name="ticket" value="${ticket}"><label>E-mail do administrador<input type="email" name="email" autocomplete="username" required maxlength="160"></label><label>Senha da Central<input type="password" name="password" autocomplete="current-password" required maxlength="512"></label>${scopes.has(ARCHIVE)?'<label><input type="checkbox" name="archiveConsent" value="yes" required> Autorizar arquivamento restrito</label>':''}<button type="submit">Autorizar consulta</button></form>`,redirect);
     }
     if(path==='/oauth/approve'){
       if(req.method!=='POST')fail(405,'Método não permitido.');
@@ -222,6 +226,8 @@ export function createChatGPTAuth(db,config,authenticate,transport=fetch){
       if(ticket.length>128||!ticket||email.length>160||password.length>512)fail(400,'Formulário inválido.');
       const pending=get('SELECT * FROM chatgpt_oauth_pending WHERE id_hash=? AND expires>?',hash(ticket),Date.now());
       if(!pending)fail(400,'Solicitação vencida. Reinicie a autorização no ChatGPT.');
+      const archiveRequested=pending.scope.split(' ').includes(ARCHIVE);
+      if(archiveRequested&&(!canArchive(pending.client_id)||form.get('archiveConsent')!=='yes'))fail(403,'Consentimento explícito de arquivamento necessário.');
       const ip=String(req.socket.remoteAddress||'');
       const key=ip+'|'+hash(email),globalKey=abuseKey(ip);
       if((!attempts.has(key)||!attempts.has(globalKey))&&!prune(attempts))fail(429,'Muitas tentativas. Aguarde.');
@@ -240,7 +246,7 @@ export function createChatGPTAuth(db,config,authenticate,transport=fetch){
       if(claim.changes!==1)fail(400,'Solicitação vencida ou já utilizada.');
       attempts.delete(key);
       const code=random();
-      run('INSERT INTO chatgpt_oauth_codes VALUES(?,?,?,?,?,?,?)',hash(code),pending.client_id,pending.redirect_uri,pending.challenge+'.'+passwordStamp(account.id),account.id,resource,Date.now()+300000);
+      run('INSERT INTO chatgpt_oauth_codes VALUES(?,?,?,?,?,?,?)',hash(code),pending.client_id,pending.redirect_uri,(archiveRequested?archivePrefix():'')+pending.challenge+'.'+passwordStamp(account.id),account.id,resource,Date.now()+300000);
       const callback=new URL(pending.redirect_uri);
       callback.searchParams.set('code',code);
       callback.searchParams.set('state',pending.state);
@@ -260,10 +266,10 @@ export function createChatGPTAuth(db,config,authenticate,transport=fetch){
         if(code.length>200||!code||!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier))return tokenError(res);
         const row=get('SELECT * FROM chatgpt_oauth_codes WHERE code_hash=? AND expires>?',hash(code),Date.now());
         if(!row||row.client_id!==clientId||row.redirect_uri!==redirect||row.resource!==resource||!currentAdmin(row.user_id)||
-            !safe(sha256url(verifier)+'.'+passwordStamp(row.user_id),row.challenge))return tokenError(res);
+            !safe((row.challenge.startsWith('archive.')&&canArchive(clientId)?archivePrefix():'')+sha256url(verifier)+'.'+passwordStamp(row.user_id),row.challenge))return tokenError(res);
         const tokens=transaction(()=>{
           const claim=run('DELETE FROM chatgpt_oauth_codes WHERE code_hash=?',hash(code));
-          return claim.changes===1?issue(row.user_id,clientId):null;
+          return claim.changes===1?issue(row.user_id,clientId,null,Date.now()+30*86400000,row.challenge.startsWith('archive.')):null;
         });
         return tokens?json(res,200,tokens):tokenError(res);
       }
@@ -277,7 +283,7 @@ export function createChatGPTAuth(db,config,authenticate,transport=fetch){
           run('DELETE FROM chatgpt_oauth_access WHERE family=?',row.family);
           return tokenError(res);
         }
-        if(row.expires<=Date.now()||!familyIsCurrent(row.user_id,row.family))return tokenError(res);
+        if(row.expires<=Date.now()||!familyIsCurrent(row.user_id,row.family,row.client_id))return tokenError(res);
         const tokens=transaction(()=>{
           const claim=run('UPDATE chatgpt_oauth_refresh SET used=1 WHERE token_hash=? AND used=0 AND revoked=0',hash(secret));
           return claim.changes===1?issue(row.user_id,clientId,row.family,row.expires):null;

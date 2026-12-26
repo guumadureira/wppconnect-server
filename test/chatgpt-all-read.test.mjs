@@ -3,14 +3,17 @@ import assert from 'node:assert/strict';
 import {randomUUID,createHash} from 'node:crypto';
 import {createCentral} from '../server.mjs';
 
-async function fixture(t){
-  const origin='https://central.example',client='https://chatgpt.com/oauth/client.json';
+async function fixture(t,options={}){
+  const origin='https://central.example',client=options.archive?'https://chatgpt.com/oauth/archivage/client.json':'https://chatgpt.com/oauth/client.json';
   const redirect='https://chatgpt.com/connector_platform_oauth_redirect',verifier='r'.repeat(43);
   const legacyKey='test-only-legacy-credential-12345678901234567890',calls=[];
-  const app=createCentral({DATABASE_PATH:':memory:',WHATSAPP_MODE:'demo',PUBLIC_ORIGIN:origin,
+  const firstId=randomUUID(),folderId='approvedfolder123',drive='b!driveTest1234',folderPath='/02_Engenharia/10_Serviços_Gerais/26-12-TESTE/IMAGENS';
+  const config=options.archive?{ARCHIVE_ENABLED:'true',ARCHIVE_GRAPH_TENANT:randomUUID(),ARCHIVE_GRAPH_CLIENT:randomUUID(),ARCHIVE_GRAPH_SECRET:'synthetic-secret-not-real',ARCHIVE_SHAREPOINT_HOST:'tenant.sharepoint.com',ARCHIVE_DRIVE_ID:drive,ARCHIVE_CHATGPT_CLIENT_ID:client,ARCHIVE_FOLDER_ALLOWLIST:JSON.stringify([{conversationId:firstId,folderId,path:folderPath}])}:{};
+  const app=createCentral({ ...config,DATABASE_PATH:':memory:',WHATSAPP_MODE:'demo',PUBLIC_ORIGIN:origin,
     SETUP_TOKEN:'test-setup',CHATGPT_OAUTH_ENABLED:'true',CHATGPT_OAUTH_ADMIN_EMAIL:'admin@example.invalid',
     CHATGPT_OAUTH_READ_ALL_CONTACTS:'true',CENTRAL_MCP_ENABLED:'true',CENTRAL_MCP_TOKEN:legacyKey,
-    CENTRAL_MCP_ALLOWED_PHONES:'5544999990001',CENTRAL_MCP_SEND_ENABLED:'true'},async url=>{
+    CENTRAL_MCP_ALLOWED_PHONES:'5544999990001',CENTRAL_MCP_SEND_ENABLED:'true'},async (url,opts)=>{
+    if(options.archive&&url!==client)return options.transport(url,opts,{folderId,drive,folderPath});
     calls.push(String(url));assert.equal(url,client,'Somente CIMD fictício pode ser consultado');
     return Response.json({client_id:client,client_name:'ChatGPT',redirect_uris:[redirect],token_endpoint_auth_method:'none'});
   });
@@ -20,19 +23,19 @@ async function fixture(t){
   assert.equal((await post('/api/setup',{name:'Admin',email:'admin@example.invalid',password:'test-password-only',setupToken:'test-setup'},{origin})).status,201);
   const ids=[],contacts=[];
   for(let i=0;i<36;i++){
-    const id=randomUUID(),contactId=randomUUID(),phone='55449876'+String(i).padStart(5,'0');ids.push({id,phone});contacts.push(contactId);
+    const id=i===0?firstId:randomUUID(),contactId=randomUUID(),phone='55449876'+String(i).padStart(5,'0');ids.push({id,phone});contacts.push(contactId);
     app.db.prepare('INSERT INTO conversations(id,name,phone,status,updated) VALUES(?,?,?,?,?)').run(id,'Conversa '+i,phone,i===0?'closed':'open',Date.now());
     app.db.prepare('INSERT INTO contacts(id,name,phone,email,notes,created,updated) VALUES(?,?,?,?,?,?,?)').run(contactId,'Contato '+i,phone,'test'+i+'@example.invalid','Observação fictícia',Date.now(),Date.now());
   }
   for(let i=0;i<70;i++)app.db.prepare("INSERT INTO messages(id,conversation_id,direction,body,status,created) VALUES(?,?,'in',?,'received',?)")
     .run(randomUUID(),ids[0].id,'Mensagem fictícia '+i,Date.now()+i);
-  const q=new URLSearchParams({response_type:'code',client_id:client,redirect_uri:redirect,resource:origin+'/mcp/chatgpt',scope:'central:read',state:'test-state',
+  const q=new URLSearchParams({response_type:'code',client_id:client,redirect_uri:redirect,resource:origin+'/mcp/chatgpt',scope:options.grant?'central:read central:archive':'central:read',state:'test-state',
     code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256'});
   const page=await fetch(base+'/oauth/authorize?'+q);assert.equal(page.status,200);
   const html=await page.text();assert.match(html,/todas as conversas e contatos/);
   const ticket=/name="ticket" value="([^"]+)"/.exec(html)[1];
   const approve=await fetch(base+'/oauth/approve',{method:'POST',redirect:'manual',headers:{origin,'content-type':'application/x-www-form-urlencoded'},
-    body:new URLSearchParams({ticket,email:'admin@example.invalid',password:'test-password-only'})});assert.equal(approve.status,302);
+    body:new URLSearchParams({ticket,email:'admin@example.invalid',password:'test-password-only',...(options.grant?{archiveConsent:'yes'}:{})})});assert.equal(approve.status,302);
   const token=await fetch(base+'/oauth/token',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({
     grant_type:'authorization_code',client_id:client,redirect_uri:redirect,resource:origin+'/mcp/chatgpt',code:new URL(approve.headers.get('location')).searchParams.get('code'),code_verifier:verifier})});
   assert.equal(token.status,200);const credential=(await token.json()).access_token;
@@ -41,7 +44,7 @@ async function fixture(t){
   const tool=async(name,args)=>(await rpc('tools/call',{name,arguments:args})).result;
   const legacy=async(name,args)=>{const response=await post('/mcp',{jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args}},
     {authorization:'Bearer '+legacyKey,accept:'application/json'});return response.json();};
-  return{app,ids,contacts,rpc,tool,legacy,calls};
+  return{app,ids,contacts,rpc,tool,legacy,calls,folderId};
 }
 
 test('leitura completa pagina conversas e agenda, busca e consulta contato sem criar registros',async t=>{
@@ -176,4 +179,45 @@ test('seleção por ID é explícita e todas as operações mutáveis continuam 
   assert.equal(f.app.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE direction='out'").get().n,0);
   assert.equal(f.app.db.prepare('SELECT COUNT(*) AS n FROM integration_drafts').get().n,0);
   assert.equal(f.calls.length,1);
+});
+
+test('arquivamento exige grant explícito, conversa/pasta exata, bytes e verificação sem sobrescrita',async t=>{
+ const bytes=Buffer.from('%PDF-1.4 original de teste'),state={writes:0,conflict:false,interrupt:false};
+ let name;
+ const transport=async(url,opts,{folderId,drive,folderPath})=>{
+   const u=new URL(url),method=opts.method||'GET';
+   const item=()=>({id:'savedItem123',name,size:bytes.length,file:{},parentReference:{id:folderId,driveId:drive}});
+   if(u.hostname==='login.microsoftonline.com')return Response.json({access_token:'fake-token'});
+   if(u.hostname==='tenant.sharepoint.com'){
+     assert.equal(opts.headers?.authorization,undefined);
+     if(method==='PUT'){assert.deepEqual(opts.body,bytes);state.writes++;state.saved=true;if(state.interrupt)throw Error('interrupção');return Response.json(item(),{status:201});}
+     return new Response(state.changed?Buffer.from('corrupt'):bytes);
+   }
+   assert.equal(u.hostname,'graph.microsoft.com');assert.equal(opts.headers.authorization,'Bearer fake-token');
+   if(u.pathname.endsWith('/'+folderId))return Response.json({id:folderId,name:'IMAGENS',folder:{},parentReference:{driveId:drive,path:'/drives/'+drive+'/root:'+folderPath.slice(0,-8)}});
+   if(u.pathname.endsWith('/content'))return new Response(null,{status:302,headers:{location:'https://tenant.sharepoint.com/download'}});
+   if(u.pathname.endsWith('/children'))return Response.json({value:state.saved?[item()]:[]});
+   if(u.pathname.endsWith('/createUploadSession')){assert.equal(JSON.parse(opts.body).item['@microsoft.graph.conflictBehavior'],'fail');return Response.json({uploadUrl:'https://tenant.sharepoint.com/session'});}
+   if(u.pathname.endsWith(':')){name=decodeURIComponent(u.pathname.split('/').at(-1).slice(0,-1));return state.saved?Response.json(item()):new Response(null,{status:404});}
+   throw Error('unexpected request');
+ };
+ // Separate fixture with configured server but original read-only OAuth cannot write.
+ const read=await fixture(t,{archive:true,transport:()=>{throw Error('no Graph access permitted')}});
+ assert.ok(!(await read.rpc('tools/list')).result.tools.some(x=>x.name==='arquivar_arquivo_sharepoint'));
+ assert.ok((await read.tool('arquivar_arquivo_sharepoint',{uri:'central://invalid',folderId:read.folderId})).isError);
+ const f=await fixture(t,{archive:true,grant:true,transport}),message=f.app.db.prepare('SELECT id FROM messages WHERE conversation_id=? LIMIT 1').get(f.ids[0].id);
+ const file=f.app.media.store('document','application/pdf','documento.pdf',bytes);f.app.media.link(message.id,file.id);
+ const uri=(await f.tool('listar_arquivos_recebidos',{conversaId:f.ids[0].id})).structuredContent.arquivos[0].uri;
+ const args={uri,folderId:f.folderId};
+ assert.ok((await f.rpc('tools/list')).result.tools.some(x=>x.name==='arquivar_arquivo_sharepoint'));
+ assert.ok((await f.tool('arquivar_arquivo_sharepoint',{...args,folderId:'foreignfolder123'})).isError);
+ assert.ok((await f.tool('arquivar_arquivo_sharepoint',{...args,uri:uri.replace(f.ids[0].id,f.ids[1].id)})).isError);
+ state.interrupt=true;
+ const first=await f.tool('arquivar_arquivo_sharepoint',args);
+ assert.equal(first.structuredContent.sha256,createHash('sha256').update(bytes).digest('hex'));
+ assert.equal(first.structuredContent.estado,'ja_arquivado');assert.equal(state.writes,1);
+ const next=await f.tool('arquivar_arquivo_sharepoint',args);
+ assert.equal(next.structuredContent.estado,'ja_arquivado');assert.equal(state.writes,1);
+ state.changed=true;
+ assert.ok((await f.tool('arquivar_arquivo_sharepoint',args)).isError);assert.equal(state.writes,1);
 });
